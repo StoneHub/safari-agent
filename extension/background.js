@@ -7,6 +7,10 @@ let stopped = true, initialized = false, controller = null, nativePort = null;
 const connectionId = crypto.randomUUID();
 let sequence = 0;
 let discoveryVersion = 0, cachedDiscovery = null;
+// Counts only (never URLs or titles): why open tabs are not available. Lets the
+// bridge and popup explain an empty tab list instead of returning a bare [].
+let diagnostics = null;
+const emptyDiagnostics = () => ({open:0,private:0,unknownWindow:0,notWeb:0,noAccess:0,unreadable:0,loading:0,available:0});
 function invalidateDiscovery() { discoveryVersion++; cachedDiscovery = null; }
 const within = (promise, ms) => Promise.race([promise,new Promise((_,reject) => setTimeout(() => reject(new Error('Timed out')),ms))]);
 const safeURL = url => {
@@ -40,10 +44,13 @@ async function discover(epoch) {
   if (!valid()) return [];
   const allowed = [];
   const present = new Set();
+  const counts = emptyDiagnostics();
+  counts.open = tabs.length;
   let loadingSkipped = false;
   for (const tab of tabs.slice(0,500)) {
     if (!valid()) break;
-    if (!eligibleTab(tab) || !(await hostAllowed(tab.url))) { grants.delete(tab.id); continue; }
+    if (!eligibleTab(tab)) { counts[tab?.incognito === true ? 'private' : tab?.incognito === false && Number.isInteger(tab?.id) ? 'notWeb' : 'unknownWindow']++; grants.delete(tab.id); continue; }
+    if (!(await hostAllowed(tab.url))) { counts.noAccess++; grants.delete(tab.id); continue; }
     if (!valid()) break;
     try {
       let grant = grants.get(tab.id), document;
@@ -61,21 +68,26 @@ async function discover(epoch) {
           // Never bind the outgoing document, or one still parsing, to the new URL.
           const state = await bounded(browser.tabs.sendMessage(tab.id,{kind:'state'}));
           if (!valid()) break;
-          if (document === outgoing.get(tab.id) || state?.url !== tab.url || !['interactive','complete'].includes(state?.ready)) { grants.delete(tab.id); loadingSkipped = true; continue; }
+          if (document === outgoing.get(tab.id) || state?.url !== tab.url || !['interactive','complete'].includes(state?.ready)) { grants.delete(tab.id); loadingSkipped = true; counts.loading++; continue; }
         }
         grant = {url:tab.url,document,grantId:crypto.randomUUID()};
       }
       const latest = await browser.tabs.get(tab.id);
       if (!valid()) break;
       if (!eligibleTab(latest) || latest.url !== tab.url || typeof document !== 'string' || !document || document.length > 128) {
-        grants.delete(tab.id); continue;
+        grants.delete(tab.id); counts.unreadable++; continue;
       }
       grants.set(tab.id,grant); present.add(tab.id);
       if (latest.status !== 'loading') outgoing.delete(tab.id);
       allowed.push({id:tab.id,url:tab.url,title:latest.title || '',grantId:grant.grantId});
-    } catch { grants.delete(tab.id); if (tab.status === 'loading') loadingSkipped = true; }
+    } catch {
+      grants.delete(tab.id);
+      if (tab.status === 'loading') { loadingSkipped = true; counts.loading++; } else counts.unreadable++;
+    }
   }
   if (!valid()) return [];
+  counts.available = allowed.length;
+  diagnostics = counts;
   for (const id of grants.keys()) if (!present.has(id)) grants.delete(id);
   // While a page is still loading, rediscover on every sync instead of caching
   // its absence for five seconds.
@@ -123,7 +135,7 @@ async function sync() {
     const timeout = setTimeout(() => requestController.abort(),5000);
     let response;
     try {
-      response = await fetch(`http://127.0.0.1:${connection.port}/sync`,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${connection.token}`},body:JSON.stringify({tabs,results,connectionId,sequence:++sequence,stopped}),signal:requestController.signal});
+      response = await fetch(`http://127.0.0.1:${connection.port}/sync`,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${connection.token}`},body:JSON.stringify({tabs,results,connectionId,sequence:++sequence,stopped,...(!stopped && diagnostics ? {diagnostics} : {})}),signal:requestController.signal});
     } finally { clearTimeout(timeout); }
     if (!response.ok) throw new Error('Bridge unavailable');
     const data = await response.json();
@@ -169,7 +181,7 @@ async function sync() {
     if (epoch !== generation || (!stopped && requestDiscoveryVersion !== discoveryVersion)) void sync();
   }
 }
-function invalidate() { generation++; grants.clear(); results = []; invalidateDiscovery(); controller?.abort(); }
+function invalidate() { generation++; diagnostics = null; grants.clear(); results = []; invalidateDiscovery(); controller?.abort(); }
 browser.tabs.onRemoved.addListener(id => { grants.delete(id); outgoing.delete(id); invalidateDiscovery(); void sync(); });
 browser.tabs.onUpdated.addListener((id, change) => {
   invalidateDiscovery();
@@ -199,7 +211,7 @@ browser.runtime.onMessage.addListener(async (message, sender) => {
     await browser.storage.local.set({agentStopped:false});
   }
   await sync();
-  return {status,stopped,available:grants.size};
+  return {status,stopped,available:grants.size,diagnostics:stopped ? null : diagnostics};
 });
 // Tokens and document nonces are memory-only. Stop survives extension suspension/restart.
 const initializationEpoch = generation;

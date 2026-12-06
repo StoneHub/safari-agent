@@ -48,4 +48,12 @@ with log.open('w') as stream:
         subprocess.run(['codesign','--force','--sign',identity,'--timestamp=none',
             '--entitlements',str(entitlements_path),str(app)],stdout=stream,stderr=stream,check=True)
     subprocess.run(['codesign','--verify','--deep','--strict',str(app)],stdout=stream,stderr=stream,check=True)
+    # xcodebuild registers the product with LaunchServices, and Safari then runs
+    # this build copy as a second instance of the extension beside the installed
+    # one. Two instances share one page script world, so the newer one cannot
+    # read any tab the other has touched and list_tabs comes back empty.
+    # Unregister the build copy at once; install-preview.py registers /Applications.
+    lsregister='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
+    subprocess.run(['pluginkit','-r',str(extension)],stdout=stream,stderr=stream)
+    subprocess.run([lsregister,'-u',str(app)],stdout=stream,stderr=stream)
 print('Current signed Safari Agent preview built, including native connection and wake helper.')

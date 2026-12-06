@@ -1,14 +1,34 @@
 import { randomUUID } from 'node:crypto';
 const exactlyOne = (...values) => values.filter(value => value !== undefined).length === 1;
+// Per-reason tab counts the extension reports with each sync. Counts only.
+export const diagnosticKeys = ['open','private','unknownWindow','notWeb','noAccess','unreadable','loading','available'];
+export function validDiagnostics(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === diagnosticKeys.length &&
+    diagnosticKeys.every(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 10000);
+}
+// Explains an empty list_tabs from the latest counts, or from the bridge state.
+export function explainEmpty({extensionConnected, stopped, diagnostics}) {
+  if (!extensionConnected) return 'No tabs: the Safari Agent extension is not connected. Check that it is enabled in Safari Settings > Extensions and that Safari is running.';
+  if (stopped) return 'No tabs: access is Stopped in the Safari Agent toolbar popup. Only the user can Resume.';
+  if (!diagnostics) return 'No tabs reported yet; the extension has not finished discovery. Try again.';
+  const d = diagnostics, parts = [];
+  if (d.noAccess) parts.push(`${d.noAccess} without Safari website access for Safari Agent (Safari Settings > Extensions > Safari Agent > Edit Websites, or the toolbar button)`);
+  if (d.unreadable) parts.push(`${d.unreadable} where the page script could not be injected or did not answer`);
+  if (d.loading) parts.push(`${d.loading} still loading`);
+  if (d.private) parts.push(`${d.private} in private windows (always excluded)`);
+  if (d.unknownWindow) parts.push(`${d.unknownWindow} whose window type Safari did not report (excluded as possibly private)`);
+  if (d.notWeb) parts.push(`${d.notWeb} not on an http(s) page, or whose URL Safari withheld`);
+  return `No tabs available. Safari reported ${d.open} open tab${d.open === 1 ? '' : 's'}${parts.length ? ': ' + parts.join('; ') : ''}.`;
+}
 export class Broker {
-  tabs = []; lastSync = 0; pending = new Map(); queue = []; waiters = new Set();
+  tabs = []; lastSync = 0; diagnostics = null; stopped = false; pending = new Map(); queue = []; waiters = new Set();
   connectionId = null; sequence = -1; retiredConnections = new Set(); seen = new Map();
   // A tab leaves the list while its next document loads after navigation.
   // Calls for a recently listed tab wait this long for it to return.
   constructor({tabWait = 12000, recentTab = 60000} = {}) { this.tabWait = tabWait; this.recentTab = recentTab; }
   sync(tabs, results = [], metadata) {
     if (metadata) {
-      const {connectionId,sequence,stopped}=metadata;
+      const {connectionId,sequence,stopped,diagnostics}=metadata;
       if (this.retiredConnections.has(connectionId)) return [];
       if (connectionId !== this.connectionId) {
         if (this.connectionId) this.retiredConnections.add(this.connectionId);
@@ -16,6 +36,8 @@ export class Broker {
       }
       if (sequence <= this.sequence) return [];
       this.sequence=sequence;
+      this.stopped=stopped===true;
+      this.diagnostics=!this.stopped && validDiagnostics(diagnostics) ? diagnostics : null;
     }
     this.lastSync = Date.now();
     for (const ready of this.waiters) ready();

@@ -6,6 +6,14 @@ The requested workflow is now automatic connection and discovery of ordinary ope
 
 The corrected native implementation is built and installed, and the first real Safari form round trip passed with the popup closed. Long idle/sleep and Safari relaunch remain separate checks. Public binaries and App Store distribution remain separate.
 
+## Empty tab list from a second extension instance — 0.2.6
+
+On December 5, `list_tabs` returned `[]` with website access allowed for every site and Stop off. Per-reason counts (new in this build) showed the extension connected, `noAccess` 0, and every web tab `unreadable`. Cause: `xcodebuild` registers its DerivedData product with LaunchServices, and Safari runs that copy as a second instance of the extension beside the installed one. Both instances share one page script world, so each instance's injection finds the other's install flag, returns early, and gets no reply. The bridge follows the newest session, which sees zero tabs. A stopped duplicate also leaves the tabs it touched unreadable until its instance unloads.
+
+Fix: `build-preview.py` unregisters the build copy as soon as the build finishes (Safari may still run it for about a second), and `install-preview.py` unregisters the build copy, then registers the installed copy and waits until it is the only one. Removing the build copy also drops its byte-identical installed twin, so registration must come after removal, with a fresh timestamp. With one instance, a fresh `https://example.com` tab was listed and read; 30 Node tests pass. An empty `list_tabs` now adds a one-line reason (not connected, Stopped, missing website access, unreadable, loading, private or not a web page), and the popup shows the same counts.
+
+Not verified: two tabs restored at Safari's relaunch stayed unreadable under every single instance. They are likely restored but not yet loaded; opening or reloading each should make it available.
+
 ## Real Safari acceptance — 0.2.2
 
 After the operator approved Safari website access and closed the popup, the bridge connected automatically. The first real trial exposed a custom-port bug: permission checks used URL origins containing a port, which Safari rejects as an invalid match-pattern host. A direct check using the installed WebKit API rejected the port-containing pattern and accepted the host-only pattern. Preview 0.2.2 checks scheme/hostname permissions while preserving the full tab URL and document identity. A regression check covers the localhost case; 22 Node tests pass.

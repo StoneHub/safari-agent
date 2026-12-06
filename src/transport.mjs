@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
+import { validDiagnostics } from './broker.mjs';
 export function createTransport(broker, token, options = {}) {
   if (typeof token !== 'string' || token.length < 32) throw new Error('Pairing token must contain at least 32 characters');
   return http.createServer(async (req, res) => {
@@ -19,7 +20,8 @@ export function createTransport(broker, token, options = {}) {
       let result;
       if (req.url === '/sync') {
         if (!Array.isArray(data.tabs) || !Array.isArray(data.results) || data.tabs.length > 500 || data.results.length > 16 || typeof data.connectionId !== 'string' || !/^[a-f0-9-]{36}$/.test(data.connectionId) || !Number.isSafeInteger(data.sequence) || data.sequence < 0) throw new Error('Invalid sync');
-        result={commands:broker.sync(data.tabs,data.results,{connectionId:data.connectionId,sequence:data.sequence,stopped:data.stopped===true})};
+        if (data.diagnostics !== undefined && !validDiagnostics(data.diagnostics)) throw new Error('Invalid sync');
+        result={commands:broker.sync(data.tabs,data.results,{connectionId:data.connectionId,sequence:data.sequence,stopped:data.stopped===true,diagnostics:data.diagnostics})};
       } else if (req.url === '/status' && options.status) result=options.status();
       else if (req.url === '/lease' && options.lease) result=options.lease(data);
       else if (req.url === '/call' && options.wake) {
