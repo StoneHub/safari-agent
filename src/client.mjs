@@ -40,6 +40,7 @@ export async function connect() {
       try{return await connectionRequest(connection,'/call',{name,args:args||{}},30000);}
       catch{throw new Error('Safari bridge connection lost; outcome unknown. Inspect before retrying an action.');}
     },
+    status:()=>connectionRequest(connection,'/status',{},1500),
     close:async()=>{clearInterval(heartbeat);await lease(false).catch(()=>{});}
   };
 }

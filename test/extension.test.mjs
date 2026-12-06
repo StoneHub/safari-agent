@@ -94,6 +94,8 @@ test('private, denied-host and non-HTTP tabs never appear or receive injection; 
  h.advance(6000);await h.tick();
  assert.deepEqual(h.requests.at(-1).tabs.map(t=>t.id),[1]);
  assert.deepEqual([...new Set(h.injections.map(x=>x.target.tabId))],[1,6]);
+ // Each exclusion is counted by reason, and no URL or title travels with the counts.
+ assert.deepEqual(h.requests.at(-1).diagnostics,{open:6,private:1,unknownWindow:1,notWeb:1,noAccess:1,unreadable:0,loading:1,available:1});
 });
 test('a navigating tab returns as soon as its new document has parsed, not at the load event',async()=>{
  const h=await harness();const old=h.requests.at(-1).tabs[0].grantId;

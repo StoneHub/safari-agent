@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Install the current signed development build, with private rollback staging."""
-import argparse, hashlib, json, os, plistlib, re, shutil, subprocess, tempfile
+import argparse, hashlib, json, os, plistlib, re, shutil, subprocess, tempfile, time
 from pathlib import Path
 APP_ID = 'app.stonehub.safari-agent'
 def require(test, message):
@@ -46,6 +46,16 @@ try:
         require(hashes(destination)==expected,'Installed files differ from build')
         apex=next((destination/'Contents/PlugIns').glob('*.appex'))
         require(info(apex)['CFBundleIdentifier']==APP_ID+'.Extension','Unexpected extension identity')
+        # Only one copy may be registered: Safari runs every registered copy as
+        # its own extension instance, and two instances break tab discovery.
+        # Unregister the build copy first (it may already be gone). Removing it
+        # also drops its byte-identical installed twin, so register the
+        # installed copy afterwards, with a fresh timestamp so it is accepted.
+        launchservices='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
+        subprocess.run(['pluginkit','-r',str(source/'Contents/PlugIns'/apex.name)],capture_output=True)
+        subprocess.run([launchservices,'-u',str(source)],capture_output=True)
+        os.utime(apex)
+        subprocess.run([launchservices,'-f',str(destination)],check=True)
         subprocess.run(['pluginkit','-a',str(apex)],check=True)
     except BaseException:
         try:
@@ -55,11 +65,13 @@ try:
             keep=True
             raise RuntimeError('Rollback requires inspection; previous product retained at '+str(previous))
         raise
-    source_apex=source/'Contents/PlugIns'/apex.name
-    subprocess.run(['pluginkit','-r',str(source_apex)],check=True)
-    launchservices='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
-    subprocess.run([launchservices,'-u',str(source)],check=True)
-    subprocess.run([launchservices,'-f',str(destination)],check=True)
+    # pluginkit updates asynchronously; wait for exactly the installed copy.
+    for attempt in range(20):
+        listed=subprocess.run(['pluginkit','-mAvvv','-i',APP_ID+'.Extension'],capture_output=True,text=True,check=True).stdout
+        paths=[Path(m.group(1).strip()).resolve() for m in re.finditer(r'^\s*Path = (.+)$',listed,re.M)]
+        if paths==[apex.resolve()]:break
+        time.sleep(0.5)
+    require(paths==[apex.resolve()],'Expected only the installed Safari Agent extension to be registered; check pluginkit -mAvvv -i '+APP_ID+'.Extension (remove extra paths with pluginkit -r, re-add the installed one with pluginkit -a)')
     print(json.dumps({'installed':str(destination),'matchingFiles':len(expected),'strictSignature':True,'browserPermissionsChanged':False}))
 finally:
     if not keep:shutil.rmtree(stage)

@@ -1,5 +1,6 @@
 import readline from 'node:readline';
 import { connect } from './client.mjs';
+import { explainEmpty } from './broker.mjs';
 let connectionPromise, closing=false;
 const connection=()=>connectionPromise ||= connect().catch(error=>{connectionPromise=null;throw error;});
 const tab={tabId:{type:'integer'}};
@@ -19,7 +20,7 @@ input.on('line', async line => {
   if (msg.id === undefined) return;
   const reply = result => send({jsonrpc:'2.0',id:msg.id,result});
   try {
-    if (msg.method === 'initialize') reply({protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'safari-agent',version:'0.2.3'}});
+    if (msg.method === 'initialize') reply({protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'safari-agent',version:'0.2.6'}});
     else if (msg.method === 'ping') reply({});
     else if (msg.method === 'tools/list') reply({tools});
     else if (msg.method === 'tools/call') {
@@ -32,7 +33,15 @@ input.on('line', async line => {
         if(failed) await (await failed.catch(()=>null))?.close();
         throw error;
       }
-      reply({content:[{type:'text',text:JSON.stringify(result)}],...(result?.error ? {isError:true}:{})});
+      const content=[{type:'text',text:JSON.stringify(result)}];
+      // An empty list says why, from counts only, so nobody has to guess between
+      // permission, Stop and a disconnected extension.
+      if (name==='list_tabs' && Array.isArray(result) && result.length===0) {
+        const status=await (await connection()).status().catch(()=>null);
+        // An older daemon reports no counts; tabs may also have appeared since.
+        if (status && 'diagnostics' in status && !status.availableTabs) content.push({type:'text',text:explainEmpty(status)});
+      }
+      reply({content,...(result?.error ? {isError:true}:{})});
     } else send({jsonrpc:'2.0',id:msg.id,error:{code:-32601,message:'Method not found'}});
   } catch (error) { reply({isError:true,content:[{type:'text',text:error.message}]}); }
 });

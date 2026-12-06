@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
-import { Broker } from '../src/broker.mjs';
+import { Broker, explainEmpty } from '../src/broker.mjs';
 import { createTransport } from '../src/transport.mjs';
 const token = 'fixture-only-not-a-real-token-'.repeat(2);
 const fixture = {id:1,grantId:'grant-1',url:'https://example.test'};
@@ -50,7 +50,7 @@ test('MCP stdio initializes and advertises automatic-tab tools without starting 
  t.after(()=>{child.stdin.end();child.kill();});
  const responses=readline.createInterface({input:child.stdout})[Symbol.asyncIterator]();
  const request=async(id,method,params)=>{child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');return JSON.parse((await responses.next()).value);};
- assert.equal((await request(1,'initialize',{})).result.serverInfo.version,'0.2.3');
+ assert.equal((await request(1,'initialize',{})).result.serverInfo.version,'0.2.6');
  const tools=(await request(2,'tools/list')).result.tools;
  assert.deepEqual(tools.map(t=>t.name),['list_tabs','read_page','click','type','navigate']);
  assert.match(tools[0].description,/open Safari/);
@@ -134,4 +134,24 @@ test('Stop ends a wait at once so the call cannot run after Resume', async () =>
  assert.deepEqual(broker.sync([{...fixture,grantId:'after-resume'}],[],{connectionId:session,sequence:4}),[]);
  await assert.rejects(broker.call('click',{tabId:1,text:'x'.repeat(501)}),/500/);
  broker.close();
+});
+
+test('empty tab lists say why, from counts only', async t => {
+ const broker = new Broker(); const server = createTransport(broker,token);
+ server.listen(0,'127.0.0.1'); await once(server,'listening');
+ t.after(() => {broker.close();server.closeAllConnections();server.close();});
+ const url = `http://127.0.0.1:${server.address().port}/sync`;
+ const counts = {open:3,private:0,unknownWindow:0,notWeb:0,noAccess:3,unreadable:0,loading:0,available:0};
+ const sync = (sequence,extra) => fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${token}`,Origin:'safari-web-extension://fixture'},body:JSON.stringify({tabs:[],results:[],connectionId:'00000000-0000-4000-8000-000000000001',sequence,...extra})});
+ // Bad counts are dropped; they never cost the sync itself.
+ assert.equal((await sync(1,{diagnostics:{...counts,url:1}})).status,200); assert.equal(broker.diagnostics,null);
+ assert.equal((await sync(2,{diagnostics:{...counts,open:-1}})).status,200); assert.equal(broker.diagnostics,null);
+ assert.equal((await sync(3,{diagnostics:counts})).status,200);
+ assert.deepEqual(broker.diagnostics,counts);
+ const message = explainEmpty({extensionConnected:true,stopped:false,diagnostics:broker.diagnostics});
+ assert.match(message,/3 open tabs: 3 without Safari website access/);
+ assert.equal((await sync(4,{stopped:true,diagnostics:counts})).status,200);
+ assert.equal(broker.diagnostics,null); assert.equal(broker.stopped,true);
+ assert.match(explainEmpty({extensionConnected:true,stopped:true}),/Stopped/);
+ assert.match(explainEmpty({extensionConnected:false}),/not connected/);
 });

@@ -16,7 +16,10 @@ const wake = () => {
 };
 const server = createTransport(broker, token, {
   wake,
-  status: () => ({version:1,pid:process.pid,extensionConnected:Date.now()-broker.lastSync<5000,availableTabs:broker.tabs.length}),
+  status: () => {
+    const extensionConnected=Date.now()-broker.lastSync<5000;
+    return {version:1,pid:process.pid,extensionConnected,availableTabs:extensionConnected?broker.tabs.length:0,stopped:extensionConnected&&broker.stopped,diagnostics:extensionConnected?broker.diagnostics:null};
+  },
   lease: ({clientId,active}) => {
     if (typeof clientId !== 'string' || !/^[a-f0-9-]{36}$/.test(clientId)) throw new Error('Invalid client lease');
     if (active) clients.set(clientId,Date.now()); else clients.delete(clientId);
