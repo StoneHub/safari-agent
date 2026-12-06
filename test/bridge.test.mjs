@@ -143,8 +143,9 @@ test('empty tab lists say why, from counts only', async t => {
  const url = `http://127.0.0.1:${server.address().port}/sync`;
  const counts = {open:3,private:0,unknownWindow:0,notWeb:0,noAccess:3,unreadable:0,loading:0,available:0};
  const sync = (sequence,extra) => fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${token}`,Origin:'safari-web-extension://fixture'},body:JSON.stringify({tabs:[],results:[],connectionId:'00000000-0000-4000-8000-000000000001',sequence,...extra})});
- assert.equal((await sync(1,{diagnostics:{...counts,url:1}})).status,400);
- assert.equal((await sync(2,{diagnostics:{...counts,open:-1}})).status,400);
+ // Bad counts are dropped; they never cost the sync itself.
+ assert.equal((await sync(1,{diagnostics:{...counts,url:1}})).status,200); assert.equal(broker.diagnostics,null);
+ assert.equal((await sync(2,{diagnostics:{...counts,open:-1}})).status,200); assert.equal(broker.diagnostics,null);
  assert.equal((await sync(3,{diagnostics:counts})).status,200);
  assert.deepEqual(broker.diagnostics,counts);
  const message = explainEmpty({extensionConnected:true,stopped:false,diagnostics:broker.diagnostics});

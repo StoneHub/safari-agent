@@ -38,7 +38,8 @@ input.on('line', async line => {
       // permission, Stop and a disconnected extension.
       if (name==='list_tabs' && Array.isArray(result) && result.length===0) {
         const status=await (await connection()).status().catch(()=>null);
-        if (status) content.push({type:'text',text:explainEmpty(status)});
+        // An older daemon reports no counts; tabs may also have appeared since.
+        if (status && 'diagnostics' in status && !status.availableTabs) content.push({type:'text',text:explainEmpty(status)});
       }
       reply({content,...(result?.error ? {isError:true}:{})});
     } else send({jsonrpc:'2.0',id:msg.id,error:{code:-32601,message:'Method not found'}});

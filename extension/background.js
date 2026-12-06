@@ -45,7 +45,7 @@ async function discover(epoch) {
   const allowed = [];
   const present = new Set();
   const counts = emptyDiagnostics();
-  counts.open = tabs.length;
+  counts.open = Math.min(tabs.length,500); // the tabs actually checked below
   let loadingSkipped = false;
   for (const tab of tabs.slice(0,500)) {
     if (!valid()) break;
