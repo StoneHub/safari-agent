@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtemp, writeFile, mkdir, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -123,8 +123,9 @@ test('click and type accept exactly one target', async () => {
  await assert.rejects(broker.call('type',{tabId:1,selector:'#name'}),/Text/);
  await assert.rejects(broker.call('type',{tabId:1,selector:'#name',text:'Ada',append:'yes'}),/boolean/);
  for (const args of [{handle:'h'},{selector:'[role=tab]'},{text:'DNS'}]) broker.call('click',{tabId:1,...args}).catch(()=>{});
- broker.call('type',{tabId:1,selector:'#name',text:'Ada',append:true}).catch(()=>{});
- assert.deepEqual(broker.sync([fixture]).map(job => job.name),['click','click','click','type']);
+ broker.call('type',{tabId:1,selector:'#name',text:'Ada'}).catch(()=>{});
+ broker.call('type',{tabId:1,selector:'#name',text:' Lovelace',append:true}).catch(()=>{});
+ assert.deepEqual(broker.sync([fixture]).map(job => job.name),['click','click','click','type','append_text']);
  broker.close();
 });
 
@@ -165,33 +166,42 @@ test('upload path validation enforces realpath, denylist, regular file and size 
  const root = await mkdtemp(join(tmpdir(), 'safari-agent-uploads-'));
  t.after(() => rm(root, { recursive: true, force: true }));
  const fakeHome = join(root, 'home');
+ const externalSsh = join(root, 'external-ssh');
  const sshDir = join(fakeHome, '.ssh');
  const groupDir = join(fakeHome, 'Library', 'Group Containers', 'ABCDE12345.app.stonehub.safari-agent');
- await mkdir(sshDir, { recursive: true });
+ await mkdir(fakeHome, { recursive: true });
+ await mkdir(externalSsh, { recursive: true });
+ await symlink(externalSsh, sshDir);
  await mkdir(groupDir, { recursive: true });
  const keyFile = join(sshDir, 'id_ed25519');
+ const realKeyFile = join(externalSsh, 'id_ed25519');
  const groupFile = join(groupDir, 'connection.json');
  const goodFile = join(root, 'clip.mp4');
  const emptyFile = join(root, 'empty.txt');
  const bigFile = join(root, 'big.bin');
  const sneakyLink = join(root, 'innocent.png');
- await writeFile(keyFile, 'fake-key');
+ const fifoPath = join(root, 'pipe.fifo');
+ await writeFile(realKeyFile, 'fake-key');
  await writeFile(groupFile, '{}');
  await writeFile(goodFile, Buffer.alloc(1024, 0x55));
  await writeFile(emptyFile, '');
  await writeFile(bigFile, Buffer.alloc(2048, 0x11));
  await symlink(keyFile, sneakyLink);
+ execFileSync('mkfifo', [fifoPath]);
 
  const opts = { home: fakeHome, maxFileBytes: 1500, maxTotalBytes: 2500 };
  assert.equal(isDeniedPath(join(fakeHome, '.ssh', 'id_ed25519'), { home: fakeHome }), true);
+ assert.equal(isDeniedPath(realKeyFile, { home: fakeHome }), true);
  assert.equal(isDeniedPath(join(fakeHome, '.aws', 'credentials'), { home: fakeHome }), true);
  assert.equal(isDeniedPath(groupFile, { home: fakeHome }), true);
 
  await assert.rejects(prepareUploadFiles(['relative/clip.mp4'], opts), /absolute/);
  await assert.rejects(prepareUploadFiles([root], opts), /regular file/);
+ await assert.rejects(prepareUploadFiles([fifoPath], opts), /regular file/);
  await assert.rejects(prepareUploadFiles([emptyFile], opts), /empty/);
  await assert.rejects(prepareUploadFiles([bigFile], opts), /limit/);
  await assert.rejects(prepareUploadFiles([keyFile], opts), /protected directory/);
+ await assert.rejects(prepareUploadFiles([realKeyFile], opts), /protected directory/);
  await assert.rejects(prepareUploadFiles([sneakyLink], opts), /protected directory/);
  await assert.rejects(prepareUploadFiles([groupFile], opts), /protected directory/);
 
@@ -210,21 +220,25 @@ test('upload_file gates on user approval, rechecks document grant, and serves si
  const root = await mkdtemp(join(tmpdir(), 'safari-agent-upload-e2e-'));
  t.after(() => rm(root, { recursive: true, force: true }));
  const mediaPath = join(root, 'demo.mp4');
+ const mediaPath2 = join(root, 'thumb.png');
  const mediaBytes = Buffer.alloc(1200 * 1024);
  for (let i = 0; i < mediaBytes.length; i++) mediaBytes[i] = i & 0xff;
+ const thumbBytes = Buffer.from('PNG-THUMB-BYTES');
  await writeFile(mediaPath, mediaBytes);
+ await writeFile(mediaPath2, thumbBytes);
 
  const uploadStore = new UploadStore();
  const broker = new Broker({ onStop: () => uploadStore.revokeAll() });
  let approvalDecision = false;
  let approvalRequests = [];
  let approvalGate = null;
+ let onWake = null;
  const server = createTransport(broker, token, {
-  wake: () => {},
+  wake: () => onWake?.(),
   upload: createUploadHandler({
    broker,
    uploadStore,
-   wake: () => {},
+   wake: () => onWake?.(),
    confirmUpload: async req => {
     approvalRequests.push(req);
     if (approvalGate) await approvalGate;
@@ -246,6 +260,18 @@ test('upload_file gates on user approval, rechecks document grant, and serves si
   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, Origin: 'safari-web-extension://fixture' },
   body: JSON.stringify({ tabs, results, connectionId: session, sequence: ++seq, ...extra })
  }).then(r => r.json());
+ const waitForCommand = async (tabs, expectedName) => {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+   const res = await postSync(tabs);
+   if (res.commands.length) {
+    assert.equal(res.commands[0].name, expectedName);
+    return res.commands[0];
+   }
+   await new Promise(r => setTimeout(r, 10));
+  }
+  throw new Error(`Timed out waiting for ${expectedName}`);
+ };
  const postCall = (name, args) => fetch(`${base}/call`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -256,22 +282,21 @@ test('upload_file gates on user approval, rechecks document grant, and serves si
 
  // 1. Pre-flight failure avoids prompting the user at all.
  const badTargetCall = postCall('upload_file', { tabId: 1, selector: '#not-file', paths: [mediaPath] });
- await new Promise(r => setTimeout(r, 20));
- let { commands } = await postSync([tab]);
- assert.equal(commands[0].name, 'inspect_file_input');
- await postSync([tab], [{ id: commands[0].id, result: { ok: false, error: 'Target element is not a file input' } }]);
+ let cmd = await waitForCommand([tab], 'inspect_file_input');
+ await postSync([tab], [{ id: cmd.id, result: { ok: false, error: 'Target element is not a file input' } }]);
  assert.match((await badTargetCall).error, /not a file input/);
  assert.equal(approvalRequests.length, 0);
 
- // 2. Denied approval cancels cleanly and never stages an upload.
+ // 2. Denied approval cancels cleanly and never stages an upload; untrusted title/url are omitted.
  approvalDecision = false;
  const deniedCall = postCall('upload_file', { tabId: 1, selector: '#media', paths: [mediaPath] });
- await new Promise(r => setTimeout(r, 20));
- ({ commands } = await postSync([tab]));
- await postSync([tab], [{ id: commands[0].id, result: { ok: true, multiple: true, accept: 'video/mp4' } }]);
+ cmd = await waitForCommand([tab], 'inspect_file_input');
+ await postSync([tab], [{ id: cmd.id, result: { ok: true, multiple: true, accept: 'video/mp4' } }]);
  assert.match((await deniedCall).error, /cancelled by user/);
  assert.equal(approvalRequests.length, 1);
  assert.equal(approvalRequests[0].origin, 'https://x.test');
+ assert.equal('tabTitle' in approvalRequests[0], false);
+ assert.equal('url' in approvalRequests[0], false);
  assert.equal(approvalRequests[0].files[0].size, mediaBytes.length);
  assert.equal(uploadStore.entries.size, 0);
 
@@ -280,10 +305,9 @@ test('upload_file gates on user approval, rechecks document grant, and serves si
  approvalGate = new Promise(r => { releaseGate = r; });
  approvalDecision = true;
  const navRaceCall = postCall('upload_file', { tabId: 1, selector: '#media', paths: [mediaPath] });
- await new Promise(r => setTimeout(r, 20));
- ({ commands } = await postSync([tab]));
- await postSync([tab], [{ id: commands[0].id, result: { ok: true, multiple: true, accept: 'video/mp4' } }]);
- await new Promise(r => setTimeout(r, 20));
+ cmd = await waitForCommand([tab], 'inspect_file_input');
+ await postSync([tab], [{ id: cmd.id, result: { ok: true, multiple: true, accept: 'video/mp4' } }]);
+ while (approvalRequests.length < 2) await new Promise(r => setTimeout(r, 10));
  const navigatedTab = { ...tab, grantId: 'grant-2', url: 'https://other.test/' };
  await postSync([navigatedTab]);
  releaseGate();
@@ -291,29 +315,33 @@ test('upload_file gates on user approval, rechecks document grant, and serves si
  assert.match((await navRaceCall).error, /changed or access stopped/);
  assert.equal(uploadStore.entries.size, 0);
 
- // 4. Approved upload serves exact binary bytes once over /upload, rejects bad auth/origin, and returns result.
- const okCall = postCall('upload_file', { tabId: 1, selector: '#media', paths: [mediaPath] });
- await new Promise(r => setTimeout(r, 20));
- ({ commands } = await postSync([navigatedTab]));
- assert.equal(commands[0].name, 'inspect_file_input');
- await postSync([navigatedTab], [{ id: commands[0].id, result: { ok: true, multiple: true, accept: 'video/mp4' } }]);
- await new Promise(r => setTimeout(r, 20));
- ({ commands } = await postSync([navigatedTab]));
- assert.equal(commands[0].name, 'upload_file');
- const staged = commands[0].args.files[0];
- assert.equal(staged.size, mediaBytes.length);
+ // 4. Post-approval wake resyncs a suspended extension (>5s stale) and multi-file upload survives >5s between files.
+ approvalGate = new Promise(r => { releaseGate = r; });
+ const okCall = postCall('upload_file', { tabId: 1, selector: '#media', paths: [mediaPath, mediaPath2] });
+ cmd = await waitForCommand([navigatedTab], 'inspect_file_input');
+ await postSync([navigatedTab], [{ id: cmd.id, result: { ok: true, multiple: true, accept: 'video/mp4,image/png' } }]);
+ while (approvalRequests.length < 3) await new Promise(r => setTimeout(r, 10));
+ // Simulate MV3 background suspension (>5s stale lastSync) during approval; post-approval wake restores sync.
+ broker.lastSync = Date.now() - 6000;
+ onWake = () => { onWake = null; setTimeout(() => { void postSync([navigatedTab]); }, 15); };
+ releaseGate();
+ approvalGate = null;
+ cmd = await waitForCommand([navigatedTab], 'upload_file');
+ const [staged1, staged2] = cmd.args.files;
+ assert.equal(staged1.size, mediaBytes.length);
+ assert.equal(staged2.size, thumbBytes.length);
 
  // Website origin and missing auth are rejected on /upload.
  const badOrigin = await fetch(`${base}/upload`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, Origin: 'https://evil.example' },
-  body: JSON.stringify({ uploadId: staged.uploadId })
+  body: JSON.stringify({ uploadId: staged1.uploadId })
  });
  assert.equal(badOrigin.status, 403);
  const noAuth = await fetch(`${base}/upload`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', Origin: 'safari-web-extension://fixture' },
-  body: JSON.stringify({ uploadId: staged.uploadId })
+  body: JSON.stringify({ uploadId: staged1.uploadId })
  });
  assert.equal(noAuth.status, 401);
 
@@ -321,30 +349,50 @@ test('upload_file gates on user approval, rechecks document grant, and serves si
  const firstFetch = await fetch(`${base}/upload`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, Origin: 'safari-web-extension://fixture' },
-  body: JSON.stringify({ uploadId: staged.uploadId })
+  body: JSON.stringify({ uploadId: staged1.uploadId })
  });
  assert.equal(firstFetch.status, 200);
- const downloaded = Buffer.from(await firstFetch.arrayBuffer());
- assert.deepEqual(downloaded, mediaBytes);
+ assert.deepEqual(Buffer.from(await firstFetch.arrayBuffer()), mediaBytes);
 
  const replayFetch = await fetch(`${base}/upload`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, Origin: 'safari-web-extension://fixture' },
-  body: JSON.stringify({ uploadId: staged.uploadId })
+  body: JSON.stringify({ uploadId: staged1.uploadId })
  });
  assert.equal(replayFetch.status, 404);
 
- await postSync([navigatedTab], [{ id: commands[0].id, result: { uploaded: true, files: [{ name: 'demo.mp4', size: mediaBytes.length, mimeType: 'video/mp4' }] } }]);
- assert.deepEqual(await okCall, { uploaded: true, files: [{ name: 'demo.mp4', size: mediaBytes.length, mimeType: 'video/mp4' }] });
+ // File 2 still succeeds even after >5s has elapsed since last /sync while upload_file is pending.
+ broker.lastSync = Date.now() - 6000;
+ const secondFetch = await fetch(`${base}/upload`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, Origin: 'safari-web-extension://fixture' },
+  body: JSON.stringify({ uploadId: staged2.uploadId })
+ });
+ assert.equal(secondFetch.status, 200);
+ assert.deepEqual(Buffer.from(await secondFetch.arrayBuffer()), thumbBytes);
 
- // 5. Stop immediately revokes staged upload tokens.
+ await postSync([navigatedTab], [{ id: cmd.id, result: { uploaded: true, files: [{ name: 'demo.mp4', size: mediaBytes.length, mimeType: 'video/mp4' }, { name: 'thumb.png', size: thumbBytes.length, mimeType: 'image/png' }] } }]);
+ assert.deepEqual(await okCall, { uploaded: true, files: [{ name: 'demo.mp4', size: mediaBytes.length, mimeType: 'video/mp4' }, { name: 'thumb.png', size: thumbBytes.length, mimeType: 'image/png' }] });
+
+ // 5. File modified during approval is rejected before staging.
+ const mutablePath = join(root, 'mutable.txt');
+ await writeFile(mutablePath, 'original');
+ approvalGate = new Promise(r => { releaseGate = r; });
+ const modifiedCall = postCall('upload_file', { tabId: 1, selector: '#media', paths: [mutablePath] });
+ cmd = await waitForCommand([navigatedTab], 'inspect_file_input');
+ await postSync([navigatedTab], [{ id: cmd.id, result: { ok: true, multiple: true, accept: '' } }]);
+ while (approvalRequests.length < 4) await new Promise(r => setTimeout(r, 10));
+ await writeFile(mutablePath, 'original-plus-unapproved-bytes');
+ releaseGate();
+ approvalGate = null;
+ assert.match((await modifiedCall).error, /File changed during upload approval/);
+
+ // 6. Stop immediately revokes staged upload tokens.
  const stopCall = postCall('upload_file', { tabId: 1, selector: '#media', paths: [mediaPath] });
- await new Promise(r => setTimeout(r, 20));
- ({ commands } = await postSync([navigatedTab]));
- await postSync([navigatedTab], [{ id: commands[0].id, result: { ok: true, multiple: true, accept: 'video/mp4' } }]);
- await new Promise(r => setTimeout(r, 20));
- ({ commands } = await postSync([navigatedTab]));
- const revokedId = commands[0].args.files[0].uploadId;
+ cmd = await waitForCommand([navigatedTab], 'inspect_file_input');
+ await postSync([navigatedTab], [{ id: cmd.id, result: { ok: true, multiple: true, accept: 'video/mp4' } }]);
+ cmd = await waitForCommand([navigatedTab], 'upload_file');
+ const revokedId = cmd.args.files[0].uploadId;
  await postSync([], [], { stopped: true });
  const afterStopFetch = await fetch(`${base}/upload`, {
   method: 'POST',

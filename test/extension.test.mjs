@@ -223,7 +223,19 @@ test('content lists contenteditable roots and hidden file inputs, handles rich p
  });
  const rich = makeNode({
   tagName:'DIV', isContentEditable:true, attrs:{role:'textbox','aria-label':'Post text','data-placeholder':'What is happening?'},
-  onEvent(ev){ if(ev.type==='paste'){ ev.preventDefault(); this.pasted = ev.clipboardData.getData('text/plain'); this.textContent = this.pasted; } }
+  onEvent(ev){
+   if(ev.type==='paste'){
+    ev.preventDefault();
+    const t = ev.clipboardData.getData('text/plain');
+    this.pasted = t;
+    if (this.rejectPaste) return;
+    this.textContent = lastRange?.collapsed ? (this.textContent || '') + t : t;
+   }
+   if(ev.type==='beforeinput' && ev.inputType==='deleteContentBackward'){
+    ev.preventDefault();
+    if (!this.rejectClear) this.textContent = '';
+   }
+  }
  });
  const richChild = makeNode({ tagName:'DIV', isContentEditable:true, parentElement:rich, attrs:{} });
  const plain = makeNode({ tagName:'DIV', isContentEditable:true, attrs:{'data-placeholder':'Notes'} });
@@ -235,7 +247,7 @@ test('content lists contenteditable roots and hidden file inputs, handles rich p
  const singleFile = makeNode({
   tagName:'INPUT', type:'file', accept:'.txt', multiple:false, attrs:{}
  });
-  const secret = makeNode({ tagName:'INPUT', type:'password', attrs:{'aria-label':'Password'} });
+  const secret = makeNode({ tagName:'INPUT', type:'password', isContentEditable:true, attrs:{'aria-label':'Password'} });
   const textInput = makeNode({ tagName:'INPUT', type:'text', value:'Draft', attrs:{'aria-label':'Title'} });
   const selectEl = makeNode({ tagName:'SELECT', options:[{text:'One',value:'1',disabled:false}], attrs:{'aria-label':'Pick'} });
   const nodes = [rich, richChild, plain, readonlyEditable, hiddenFile, singleFile, secret, textInput, selectEl];
@@ -308,23 +320,37 @@ test('content lists contenteditable roots and hidden file inputs, handles rich p
   assert.equal(hiddenFileEntry?.accept, 'video/mp4,image/png');
 
   await command('type',{handle:richEntry.handle,text:'Line one\nLine two'});
-  assert.equal(rich.pasted, 'Line one\nLine two');
+  assert.equal(rich.textContent, 'Line one\nLine two');
   assert.equal(lastRange.collapsed, false);
   assert.equal(execInsertCalls.length, 0);
 
-  await command('type',{handle:richEntry.handle,text:' #launch',append:true});
+  await command('append_text',{handle:richEntry.handle,text:' #launch'});
   assert.equal(lastRange.collapsed, true);
   assert.equal(lastRange.toStart, false);
-  assert.equal(rich.pasted, ' #launch');
+  assert.equal(rich.textContent, 'Line one\nLine two #launch');
+
+  // Paste rejection by editor must fail instead of returning {typed:true}.
+  rich.rejectPaste = true;
+  await assert.rejects(command('type',{handle:richEntry.handle,text:'ignored'}),/did not accept/);
+  rich.rejectPaste = false;
+
+  // Managed clear via beforeinput clears state; ignored clear fails.
+  rich.rejectClear = true;
+  await assert.rejects(command('type',{handle:richEntry.handle,text:''}),/did not accept/);
+  rich.rejectClear = false;
+  await command('type',{handle:richEntry.handle,text:''});
+  assert.equal(rich.textContent, '');
+  await command('append_text',{handle:richEntry.handle,text:'Fresh draft'});
+  assert.equal(rich.textContent, 'Fresh draft');
 
   await command('type',{handle:plainEntry.handle,text:'Plain note'});
   assert.equal(plain.textContent, 'Plain note');
-  await command('type',{handle:plainEntry.handle,text:' + extra',append:true});
+  await command('append_text',{handle:plainEntry.handle,text:' + extra'});
   assert.equal(plain.textContent, 'Plain note + extra');
 
-  await command('type',{handle:titleEntry.handle,text:' v2',append:true});
+  await command('append_text',{handle:titleEntry.handle,text:' v2'});
   assert.equal(textInput.value, 'Draft v2');
-  await assert.rejects(command('type',{handle:pickEntry.handle,text:'One',append:true}),/not supported on <select>/);
+  await assert.rejects(command('append_text',{handle:pickEntry.handle,text:'One'}),/not supported on <select>/);
 
  await assert.rejects(command('type',{handle:readonlyEntry.handle,text:'nope'}),/cannot be edited/);
  await assert.rejects(command('type',{handle:secretEntry.handle,text:'nope'}),/cannot be edited/);
@@ -379,13 +405,14 @@ test('background chunks large approved uploads from /upload to content script an
  const chunks = h.sent.filter(m => m.kind === 'agent-upload-chunk').map(m => Buffer.from(m.data, 'base64'));
  assert.deepEqual(Buffer.concat(chunks), large);
 
- // Pressing Stop mid-upload aborts the transfer and sends agent-upload-abort.
+ // Pressing Stop during body consumption (arrayBuffer) aborts the upload signal and sends agent-upload-abort.
  const gate = deferred();
+ let uploadSignal = null;
  const h2 = await harness({
-  fetchOverride: async (url) => {
+  fetchOverride: async (url, init) => {
    if (url.endsWith('/upload')) {
-    await gate.promise;
-    return { ok: true, arrayBuffer: async () => large.buffer.slice(large.byteOffset, large.byteOffset + large.byteLength) };
+    uploadSignal = init.signal;
+    return { ok: true, arrayBuffer: async () => { await gate.promise; return large.buffer.slice(large.byteOffset, large.byteOffset + large.byteLength); } };
    }
    return null;
   }
@@ -402,6 +429,7 @@ test('background chunks large approved uploads from /upload to content script an
  const running = h2.tick();
  await flush();
  await h2.send({ kind: 'stop' });
+ assert.equal(uploadSignal?.aborted, true, 'Stop aborts the in-flight upload body read');
  gate.resolve();
  await running;
  await flush();

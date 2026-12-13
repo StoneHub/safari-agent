@@ -7,7 +7,7 @@
   const clean = value => String(value || '').replace(/\s+/g,' ').trim();
   const isFileInput = el => el?.tagName === 'INPUT' && el.type === 'file';
   const isEditable = el => {
-    if (!el) return false;
+    if (!el || ['INPUT','TEXTAREA','SELECT'].includes(el.tagName)) return false;
     if (typeof el.isContentEditable === 'boolean') return el.isContentEditable;
     return typeof el.getAttribute === 'function' && ['','true','plaintext-only'].includes(el.getAttribute('contenteditable'));
   };
@@ -172,7 +172,8 @@
   const typeContentEditable = async (el, text, {append = false} = {}) => {
     el.scrollIntoView?.({block:'center',inline:'center'});
     el.focus?.();
-    const hadText = Boolean((el.textContent || '').length);
+    const beforeText = el.textContent || '';
+    const hadText = beforeText.length > 0;
     if (typeof document.createRange === 'function' && typeof globalThis.getSelection === 'function') {
       const range = document.createRange();
       range.selectNodeContents(el);
@@ -186,18 +187,23 @@
     }
     const InputEv = typeof InputEvent === 'function' ? InputEvent : Event;
     if (text === '') {
-      if (append) return;
+      if (append || !hadText) return;
+      const before = new InputEv('beforeinput',{bubbles:true,cancelable:true,inputType:'deleteContentBackward',data:null});
+      el.dispatchEvent(before);
+      if (before.defaultPrevented) {
+        await new Promise(resolve => setTimeout(resolve,0));
+        if ((el.textContent || '').length > 0) throw new Error('Editor did not accept text clearing');
+        return;
+      }
       let cleared = typeof document.execCommand === 'function' && document.execCommand('delete',false) === true;
       if (!cleared || (el.textContent || '').length > 0) {
-        const before = new InputEv('beforeinput',{bubbles:true,cancelable:true,inputType:'deleteContentBackward',data:null});
-        el.dispatchEvent(before);
-        if (!before.defaultPrevented) {
-          el.textContent = '';
-          el.dispatchEvent(new InputEv('input',{bubbles:true,inputType:'deleteContentBackward',data:null}));
-        }
+        el.textContent = '';
+        el.dispatchEvent(new InputEv('input',{bubbles:true,inputType:'deleteContentBackward',data:null}));
       }
+      if ((el.textContent || '').length > 0) throw new Error('Editor did not accept text clearing');
       return;
     }
+    const unchanged = () => (el.textContent || '') === beforeText && (append || beforeText !== text);
     let handled = false;
     // Draft.js, Lexical, Quill and ProseMirror handle paste with clipboardData,
     // preserving multi-line paragraphs and updating internal editor state atomically.
@@ -207,7 +213,11 @@
       const pasteEvent = new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:dt});
       if (pasteEvent.clipboardData?.getData('text/plain') === text) {
         el.dispatchEvent(pasteEvent);
-        if (pasteEvent.defaultPrevented) handled = true;
+        if (pasteEvent.defaultPrevented) {
+          await new Promise(resolve => setTimeout(resolve,0));
+          if (unchanged()) throw new Error('Editor did not accept pasted text');
+          handled = true;
+        }
       }
     }
     if (!handled && typeof document.execCommand === 'function') {
@@ -216,7 +226,10 @@
     if (!handled) {
       const before = new InputEv('beforeinput',{bubbles:true,cancelable:true,inputType:'insertText',data:text});
       el.dispatchEvent(before);
-      if (!before.defaultPrevented) {
+      if (before.defaultPrevented) {
+        await new Promise(resolve => setTimeout(resolve,0));
+        if (unchanged()) throw new Error('Editor did not accept text input');
+      } else {
         el.textContent = append ? (el.textContent || '') + text : text;
         el.dispatchEvent(new InputEv('input',{bubbles:true,inputType:'insertText',data:text}));
       }
@@ -325,11 +338,11 @@
           return {ok:false,error:error.message};
         }
       }
-      if (name === 'type') {
+      if (name === 'type' || name === 'append_text') {
         const el = target({handle:args.handle,selector:args.selector});
         if (typeof args.text !== 'string' || args.text.length > 10000) throw new Error('Invalid text');
         if (args.append !== undefined && typeof args.append !== 'boolean') throw new Error('Invalid append flag');
-        const append = args.append === true;
+        const append = name === 'append_text' || args.append === true;
         if (el.tagName === 'SELECT') {
           if (append) throw new Error('append is not supported on <select> elements');
           const wanted = clean(args.text);
@@ -339,17 +352,22 @@
           el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
           return {typed:true};
         }
+        // Check INPUT/TEXTAREA (including password/file/hidden/readOnly guards)
+        // before contenteditable so a password input inside an editable ancestor stays blocked.
+        if (['INPUT','TEXTAREA'].includes(el.tagName)) {
+          if (el.readOnly || ['password','file','hidden'].includes(el.type)) throw new Error('Field cannot be edited by agent');
+          const proto = el.tagName === 'INPUT' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+          const nextValue = append ? (el.value || '') + args.text : args.text;
+          Object.getOwnPropertyDescriptor(proto,'value').set.call(el,nextValue);
+          el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
+          return {typed:true};
+        }
         if (isEditable(el)) {
           if (el.getAttribute?.('aria-readonly') === 'true') throw new Error('Field cannot be edited by agent');
           await typeContentEditable(el,args.text,{append});
           return {typed:true};
         }
-        if (!['INPUT','TEXTAREA'].includes(el.tagName) || el.readOnly || ['password','file','hidden'].includes(el.type)) throw new Error('Field cannot be edited by agent');
-        const proto = el.tagName === 'INPUT' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
-        const nextValue = append ? (el.value || '') + args.text : args.text;
-        Object.getOwnPropertyDescriptor(proto,'value').set.call(el,nextValue);
-        el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
-        return {typed:true};
+        throw new Error('Field cannot be edited by agent');
       }
       throw new Error('Unsupported command');
     });

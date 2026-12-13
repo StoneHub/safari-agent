@@ -68,24 +68,39 @@ export class Broker {
     if (this.stopped || Date.now() - this.lastSync > 5000) return false;
     return this.tabs.some(t => t.id === tabId && t.grantId === grantId && (!url || t.url === url));
   }
+  hasPendingUploadGrant(tabId, grantId) {
+    if (this.stopped) return false;
+    for (const job of this.pending.values()) {
+      if (job.name === 'upload_file' && job.tabId === tabId && job.grantId === grantId) return true;
+    }
+    return false;
+  }
   call(name, args = {}, timeout = 10000, expectedGrantId) {
     try {
       if (Date.now() - this.lastSync > 5000) this.tabs = [];
       if (name === 'list_tabs') return Promise.resolve(this.tabs.map(({id,url,title}) => ({id,url,title})));
-      if (!['read_page','click','type','navigate','inspect_file_input','upload_file'].includes(name)) throw new Error('Unknown tool');
+      if (!['read_page','click','type','append_text','navigate','inspect_file_input','upload_file'].includes(name)) throw new Error('Unknown tool');
       if (name === 'navigate' && !/^https?:\/\//.test(args.url || '')) throw new Error('Only HTTP(S) navigation allowed');
       if (name === 'click' && !(exactlyOne(args.handle,args.selector,args.text) && [args.handle,args.selector,args.text].every(v => v === undefined || typeof v === 'string'))) throw new Error('Element handle, selector or text required (exactly one)');
-      if (['type','inspect_file_input','upload_file'].includes(name) && !(exactlyOne(args.handle,args.selector) && [args.handle,args.selector].every(v => v === undefined || typeof v === 'string'))) throw new Error('Element handle or selector required (exactly one)');
+      if (['type','append_text','inspect_file_input','upload_file'].includes(name) && !(exactlyOne(args.handle,args.selector) && [args.handle,args.selector].every(v => v === undefined || typeof v === 'string'))) throw new Error('Element handle or selector required (exactly one)');
       if (name === 'click' && ((args.text ?? '').length > 500 || (args.selector ?? '').length > 1000)) throw new Error('Click text is limited to 500 characters and selectors to 1000');
-      if (['type','inspect_file_input','upload_file'].includes(name) && (args.selector ?? '').length > 1000) throw new Error('Selector is limited to 1000 characters');
-      if (name === 'type' && (typeof args.text !== 'string' || args.text.length > 10000)) throw new Error('Text must be at most 10000 characters');
+      if (['type','append_text','inspect_file_input','upload_file'].includes(name) && (args.selector ?? '').length > 1000) throw new Error('Selector is limited to 1000 characters');
+      if (['type','append_text'].includes(name) && (typeof args.text !== 'string' || args.text.length > 10000)) throw new Error('Text must be at most 10000 characters');
       if (name === 'type' && args.append !== undefined && typeof args.append !== 'boolean') throw new Error('append must be a boolean');
       if (name === 'upload_file' && (!Array.isArray(args.files) || args.files.length < 1 || args.files.length > 10 || typeof expectedGrantId !== 'string' || !expectedGrantId)) throw new Error('Staged upload files and approved grant required');
-      if (expectedGrantId !== undefined) return this.enqueue(name,args,timeout,expectedGrantId);
+      // Route append:true to a distinct internal command so older extensions
+      // reject it cleanly instead of silently replacing existing field text.
+      let commandName = name, commandArgs = args;
+      if (name === 'type' && args.append === true) {
+        commandName = 'append_text';
+        const {append: _append, ...rest} = args;
+        commandArgs = rest;
+      }
+      if (expectedGrantId !== undefined) return this.enqueue(commandName,commandArgs,timeout,expectedGrantId);
       // Queue synchronously when the tab is listed, so the command binds to the
       // grant current at call time; otherwise wait for a recently listed tab.
-      if (this.tabs.some(t => t.id === args.tabId)) return this.enqueue(name,args,timeout);
-      return this.waitForTab(args.tabId).then(() => this.enqueue(name,args,timeout));
+      if (this.tabs.some(t => t.id === commandArgs.tabId)) return this.enqueue(commandName,commandArgs,timeout);
+      return this.waitForTab(commandArgs.tabId).then(() => this.enqueue(commandName,commandArgs,timeout));
     } catch (error) { return Promise.reject(error); }
   }
   enqueue(name, args, timeout, expectedGrantId) {
@@ -96,7 +111,7 @@ export class Broker {
     return new Promise((resolve, reject) => {
       const id = randomUUID();
       const timer = setTimeout(() => { this.pending.delete(id); this.queue = this.queue.filter(c => c.id !== id); reject(new Error('Extension did not respond; outcome unknown, inspect before retrying')); }, timeout);
-      this.pending.set(id, {resolve, reject, timer, tabId: args.tabId, grantId: tab.grantId}); this.queue.push({id, name, args, grantId: tab.grantId});
+      this.pending.set(id, {resolve, reject, timer, name, tabId: args.tabId, grantId: tab.grantId}); this.queue.push({id, name, args, grantId: tab.grantId});
     });
   }
   async waitForTab(tabId) {

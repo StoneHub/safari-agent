@@ -148,20 +148,21 @@ async function performUpload(tabId, grant, command, connection, epoch) {
       const uploadController = new AbortController();
       controller = uploadController;
       const timeout = setTimeout(() => uploadController.abort(),20000);
-      let response;
+      let bytes;
       try {
-        response = await fetch(`http://127.0.0.1:${connection.port}/upload`,{
+        const response = await fetch(`http://127.0.0.1:${connection.port}/upload`,{
           method:'POST',
           headers:{'Content-Type':'application/json',Authorization:`Bearer ${connection.token}`},
           body:JSON.stringify({uploadId:file.uploadId}),
           signal:uploadController.signal
         });
+        if (!response.ok) throw new Error('Approved upload expired or unavailable');
+        bytes = new Uint8Array(await response.arrayBuffer());
       } finally {
         clearTimeout(timeout);
         if (controller === uploadController) controller = null;
       }
-      if (!response.ok) throw new Error('Approved upload expired or unavailable');
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (!stillAllowed()) throw new Error('Access stopped or document changed');
       if (bytes.length !== file.size) throw new Error('Upload byte size mismatch');
       const totalChunks = metadata[fileIndex].totalChunks;
       for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
@@ -205,7 +206,7 @@ async function sync() {
     for (const command of data.commands) {
       if (!current(epoch)) break;
       try {
-        if (!['read_page','click','type','navigate','inspect_file_input','upload_file'].includes(command.name)) throw new Error('Unsupported command');
+        if (!['read_page','click','type','append_text','navigate','inspect_file_input','upload_file'].includes(command.name)) throw new Error('Unsupported command');
         const tab = await browser.tabs.get(command.args?.tabId);
         const grant = grants.get(command.args?.tabId);
         if (!current(epoch)) throw new Error('Access stopped');

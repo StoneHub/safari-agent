@@ -22,7 +22,7 @@ export function createTransport(broker, token, options = {}) {
         result={commands:broker.sync(data.tabs,data.results,{connectionId:data.connectionId,sequence:data.sequence,stopped:data.stopped===true,diagnostics:data.diagnostics})};
       } else if (req.url === '/upload' && options.serveUpload) {
         if (typeof data.uploadId !== 'string' || !/^[a-f0-9]{64}$/.test(data.uploadId)) throw new Error('Invalid upload');
-        if (!options.serveUpload(data.uploadId, res)) { res.writeHead(404).end(); }
+        if (!(await options.serveUpload(data.uploadId, res))) { res.writeHead(404).end(); }
         return;
       } else if (req.url === '/status' && options.status) result=options.status();
       else if (req.url === '/lease' && options.lease) result=options.lease(data);

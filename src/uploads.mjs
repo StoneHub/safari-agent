@@ -1,5 +1,5 @@
 import { constants, realpathSync } from 'node:fs';
-import { open, realpath } from 'node:fs/promises';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -48,21 +48,29 @@ function within(targetPath, directory) {
 export function isDeniedPath(inputPath, { home = homedir(), connectionDir = process.env.SAFARI_AGENT_CONNECTION_DIR } = {}) {
   const candidates = new Set([canonicalDir(inputPath), resolve(inputPath)]);
   const homes = [...new Set([canonicalDir(home), resolve(home)])];
-  const protectedDirs = homes.flatMap(h => [
-    join(h, '.ssh'),
-    join(h, '.gnupg'),
-    join(h, '.aws'),
-    join(h, 'Library', 'Keychains'),
-    join(h, '.local', 'state', 'safari-agent')
-  ]);
+  const protectedRelative = [
+    ['.ssh'],
+    ['.gnupg'],
+    ['.aws'],
+    ['Library', 'Keychains'],
+    ['.local', 'state', 'safari-agent']
+  ];
+  const protectedDirs = [];
+  for (const h of homes) {
+    for (const parts of protectedRelative) {
+      const lexical = join(h, ...parts);
+      protectedDirs.push(lexical, canonicalDir(lexical));
+    }
+  }
   if (connectionDir) protectedDirs.push(canonicalDir(connectionDir), resolve(connectionDir));
   for (const candidate of candidates) {
     if (protectedDirs.some(dir => within(candidate, dir))) return true;
     for (const h of homes) {
-      const groupContainers = join(h, 'Library', 'Group Containers');
-      if (within(candidate, groupContainers) && candidate.length > groupContainers.length + 1) {
-        const firstSegment = candidate.slice(groupContainers.length + 1).split('/')[0];
-        if (firstSegment.endsWith('.app.stonehub.safari-agent')) return true;
+      for (const groupContainers of [join(h, 'Library', 'Group Containers'), canonicalDir(join(h, 'Library', 'Group Containers'))]) {
+        if (within(candidate, groupContainers) && candidate.length > groupContainers.length + 1) {
+          const firstSegment = candidate.slice(groupContainers.length + 1).split('/')[0];
+          if (firstSegment.endsWith('.app.stonehub.safari-agent')) return true;
+        }
       }
     }
   }
@@ -93,14 +101,21 @@ export async function prepareUploadFiles(paths, options = {}) {
       if (typeof rawPath !== 'string' || !rawPath || rawPath.length > 4096 || rawPath.includes('\0') || !isAbsolute(rawPath)) {
         throw new Error('Each upload path must be a valid absolute file path');
       }
+      if (isDeniedPath(rawPath, options)) {
+        throw new Error('File path is in a protected directory and cannot be uploaded');
+      }
       let canonical;
       try { canonical = await realpath(rawPath); }
       catch { throw new Error(`File not found or inaccessible: ${basename(rawPath)}`); }
       if (isDeniedPath(canonical, options)) {
         throw new Error('File path is in a protected directory and cannot be uploaded');
       }
-      const handle = await open(canonical, constants.O_RDONLY | constants.O_NOFOLLOW);
-      const entry = { handle, path: canonical, name: basename(canonical), size: 0, mimeType: mimeForName(basename(canonical)), lastModified: 0 };
+      // Check lstat before open and pass O_NONBLOCK so named pipes (FIFOs) never hang.
+      const preStat = await lstat(canonical);
+      if (!preStat.isFile()) throw new Error(`Upload path must be a regular file: ${basename(canonical)}`);
+      const flags = constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK || 0);
+      const handle = await open(canonical, flags);
+      const entry = { handle, path: canonical, name: basename(canonical), size: 0, mimeType: mimeForName(basename(canonical)), lastModified: 0, exactMtimeMs: 0 };
       files.push(entry);
       const info = await handle.stat();
       if (!info.isFile()) throw new Error(`Upload path must be a regular file: ${entry.name}`);
@@ -109,6 +124,7 @@ export async function prepareUploadFiles(paths, options = {}) {
       totalBytes += info.size;
       if (totalBytes > maxTotalBytes) throw new Error(`Total upload size exceeds ${Math.round(maxTotalBytes / (1024 * 1024))} MiB limit`);
       entry.size = info.size;
+      entry.exactMtimeMs = info.mtimeMs;
       entry.lastModified = Math.trunc(info.mtimeMs || Date.now());
     }
     return { files, closeAll };
@@ -147,7 +163,7 @@ export class UploadStore {
         current.handle.close().catch(() => {});
       }
     }, ttlMs);
-    this.entries.set(uploadId, { handle, name: file.name, mimeType: file.mimeType, size: file.size, lastModified: file.lastModified, tabId, grantId, timer });
+    this.entries.set(uploadId, { handle, name: file.name, mimeType: file.mimeType, size: file.size, lastModified: file.lastModified, exactMtimeMs: file.exactMtimeMs, tabId, grantId, timer });
     return { uploadId, name: file.name, mimeType: file.mimeType, size: file.size, lastModified: file.lastModified };
   }
   take(uploadId) {
@@ -218,8 +234,6 @@ export function createUploadHandler({ broker, uploadStore, confirmUpload = confi
       const request = {
         version: 1,
         origin,
-        url: tab.url,
-        tabTitle: tab.title || '',
         files: prepared.files.map(({ name, path, size, mimeType }) => ({ name, path, size, mimeType }))
       };
       onApprovalStart?.();
@@ -230,8 +244,19 @@ export function createUploadHandler({ broker, uploadStore, confirmUpload = confi
         onApprovalEnd?.();
       }
       if (approved !== true) return { error: 'Upload cancelled by user' };
+      // Safari MV3 may suspend background polling while waiting for human approval;
+      // wake and resync before verifying the original document grant is still active.
+      wake?.();
+      await broker.waitForSync();
+      if (!broker.getTab(tab.id)) await broker.waitForTab(tab.id);
       if (!broker.isGrantActive(tab.id, tab.grantId, tab.url)) {
         return { error: 'Tab changed or access stopped during upload approval' };
+      }
+      for (const file of prepared.files) {
+        const current = await file.handle.stat();
+        if (!current.isFile() || current.size !== file.size || current.mtimeMs !== file.exactMtimeMs) {
+          return { error: `File changed during upload approval: ${file.name}` };
+        }
       }
 
       const staged = prepared.files.map(file => {
@@ -253,18 +278,25 @@ export function createUploadHandler({ broker, uploadStore, confirmUpload = confi
 }
 
 export function createUploadServer(uploadStore, broker) {
-  return function serveUpload(uploadId, res) {
+  return async function serveUpload(uploadId, res) {
     if (broker.stopped) return false;
     const entry = uploadStore.take(uploadId);
     if (!entry) return false;
-    if (!broker.isGrantActive(entry.tabId, entry.grantId)) {
-      entry.handle.close().catch(() => {});
+    if (!broker.hasPendingUploadGrant(entry.tabId, entry.grantId)) {
+      await entry.handle.close().catch(() => {});
+      return false;
+    }
+    let current;
+    try { current = await entry.handle.stat(); }
+    catch { await entry.handle.close().catch(() => {}); return false; }
+    if (!current.isFile() || current.size !== entry.size || current.mtimeMs !== entry.exactMtimeMs) {
+      await entry.handle.close().catch(() => {});
       return false;
     }
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Length', String(entry.size));
     res.writeHead(200);
-    const stream = entry.handle.createReadStream({ autoClose: true });
+    const stream = entry.handle.createReadStream({ start: 0, end: entry.size - 1, autoClose: true });
     res.on('close', () => {
       if (!stream.destroyed) stream.destroy();
     });

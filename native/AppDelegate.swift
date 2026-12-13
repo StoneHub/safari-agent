@@ -18,9 +18,47 @@ private struct UploadFileMeta {
 
 private struct UploadApprovalRequest {
     let origin: String
-    let url: String
-    let tabTitle: String
     let files: [UploadFileMeta]
+}
+
+private func isUnsafeDisplayScalar(_ scalar: Unicode.Scalar) -> Bool {
+    let v = scalar.value
+    if v < 0x20 || v == 0x7F { return true }
+    if v == 0x061C || (0x200E...0x200F).contains(v) || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) {
+        return true
+    }
+    switch scalar.properties.generalCategory {
+    case .control, .lineSeparator, .paragraphSeparator:
+        return true
+    default:
+        return false
+    }
+}
+
+private func sanitizeDisplay(_ value: String) -> String {
+    var out = ""
+    out.reserveCapacity(value.count)
+    for scalar in value.unicodeScalars {
+        if isUnsafeDisplayScalar(scalar) {
+            out += String(format: "\\u{%04X}", scalar.value)
+        } else {
+            out.unicodeScalars.append(scalar)
+        }
+    }
+    return out
+}
+
+private func validOrigin(_ value: String) -> Bool {
+    guard value.count <= 256,
+          !value.unicodeScalars.contains(where: isUnsafeDisplayScalar),
+          let parts = URLComponents(string: value),
+          let scheme = parts.scheme, (scheme == "http" || scheme == "https"),
+          let host = parts.host, !host.isEmpty,
+          parts.user == nil, parts.password == nil,
+          parts.path.isEmpty, parts.query == nil, parts.fragment == nil else {
+        return false
+    }
+    return true
 }
 
 private func parseUploadRequest() -> UploadApprovalRequest? {
@@ -36,14 +74,11 @@ private func parseUploadRequest() -> UploadApprovalRequest? {
           CFGetTypeID(version) != CFBooleanGetTypeID(),
           version.intValue == 1,
           let origin = json["origin"] as? String,
-          origin.hasPrefix("http://") || origin.hasPrefix("https://"),
-          let url = json["url"] as? String,
-          url.hasPrefix("http://") || url.hasPrefix("https://"),
+          validOrigin(origin),
           let rawFiles = json["files"] as? [[String: Any]],
           !rawFiles.isEmpty, rawFiles.count <= 10 else {
         return nil
     }
-    let tabTitle = (json["tabTitle"] as? String) ?? ""
     var files: [UploadFileMeta] = []
     for item in rawFiles {
         guard let name = item["name"] as? String, !name.isEmpty,
@@ -56,7 +91,7 @@ private func parseUploadRequest() -> UploadApprovalRequest? {
         }
         files.append(UploadFileMeta(name: name, path: path, size: sizeNum.int64Value, mimeType: mimeType))
     }
-    return UploadApprovalRequest(origin: origin, url: url, tabTitle: tabTitle, files: files)
+    return UploadApprovalRequest(origin: origin, files: files)
 }
 
 private func formatByteSize(_ bytes: Int64) -> String {
@@ -64,10 +99,6 @@ private func formatByteSize(_ bytes: Int64) -> String {
     formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
     formatter.countStyle = .file
     return formatter.string(fromByteCount: bytes)
-}
-
-private func truncate(_ value: String, limit: Int) -> String {
-    value.count <= limit ? value : String(value.prefix(limit - 1)) + "…"
 }
 
 @MainActor
@@ -83,18 +114,16 @@ private func runConfirmUpload() -> Int32 {
     let alert = NSAlert()
     alert.alertStyle = .warning
     alert.icon = app.applicationIconImage
+    let safeOrigin = sanitizeDisplay(request.origin)
     let countText = request.files.count == 1 ? "1 local file" : "\(request.files.count) local files"
-    alert.messageText = "Allow Safari Agent to upload \(countText) to \(request.origin)?"
+    alert.messageText = "Allow Safari Agent to upload \(countText) to \(safeOrigin)?"
 
     var lines: [String] = []
-    lines.append("Site: \(truncate(request.url, limit: 160))")
-    if !request.tabTitle.isEmpty {
-        lines.append("Tab: \(truncate(request.tabTitle, limit: 120))")
-    }
+    lines.append("Origin: \(safeOrigin)")
     lines.append("")
     for file in request.files {
-        lines.append("• \(file.name) (\(formatByteSize(file.size)), \(file.mimeType))")
-        lines.append("  \(file.path)")
+        lines.append("• \(sanitizeDisplay(file.name)) (\(formatByteSize(file.size)), \(sanitizeDisplay(file.mimeType)))")
+        lines.append("  \(sanitizeDisplay(file.path))")
     }
     lines.append("")
     lines.append("Only allow this if you asked an agent to upload these files to this site.")

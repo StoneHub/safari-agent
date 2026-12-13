@@ -48,6 +48,14 @@
     richState.textContent = `Rich state: ${editorBlocks.length} block(s) [${editorBlocks.join(' | ')}] (paste=${pasteCount})`;
   }
 
+  rich.addEventListener('beforeinput', event => {
+    if (event.inputType === 'deleteContentBackward' || event.inputType === 'deleteContentForward') {
+      event.preventDefault();
+      editorBlocks = [];
+      renderRich();
+    }
+  });
+
   rich.addEventListener('paste', event => {
     event.preventDefault();
     pasteCount++;
