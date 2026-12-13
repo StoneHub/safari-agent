@@ -27,7 +27,7 @@ export function createTransport(broker, token, options = {}) {
       } else if (req.url === '/status' && options.status) result=options.status();
       else if (req.url === '/lease' && options.lease) result=options.lease(data);
       else if (req.url === '/call' && options.wake) {
-        if (!['list_tabs','read_page','click','type','navigate','upload_file'].includes(data.name) || (data.args !== undefined && (!data.args || typeof data.args !== 'object' || Array.isArray(data.args)))) throw new Error('Invalid call');
+        if (!['list_tabs','read_page','click','type','append_text','navigate','upload_file'].includes(data.name) || (data.args !== undefined && (!data.args || typeof data.args !== 'object' || Array.isArray(data.args)))) throw new Error('Invalid call');
         if (data.name === 'upload_file') {
           if (!options.upload) { res.writeHead(404).end(); return; }
           try { result = await options.upload(data.args); } catch (error) { result = { error: error.message }; }

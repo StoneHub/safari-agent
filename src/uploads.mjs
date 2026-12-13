@@ -289,7 +289,9 @@ export function createUploadServer(uploadStore, broker) {
     let current;
     try { current = await entry.handle.stat(); }
     catch { await entry.handle.close().catch(() => {}); return false; }
-    if (!current.isFile() || current.size !== entry.size || current.mtimeMs !== entry.exactMtimeMs) {
+    // Re-verify grant after async stat() so Stop or navigation during stat cannot stream bytes.
+    if (broker.stopped || !broker.hasPendingUploadGrant(entry.tabId, entry.grantId) ||
+        !current.isFile() || current.size !== entry.size || current.mtimeMs !== entry.exactMtimeMs) {
       await entry.handle.close().catch(() => {});
       return false;
     }

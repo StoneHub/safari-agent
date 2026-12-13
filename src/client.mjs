@@ -37,8 +37,15 @@ export async function connect() {
   const heartbeat=setInterval(()=>lease(true).catch(()=>{}),15000);
   return {
     call:async(name,args)=>{
-      const timeout=name==='upload_file'?155000:30000;
-      try{return await connectionRequest(connection,'/call',{name,args:args||{}},timeout);}
+      let callName=name, callArgs=args||{};
+      if (name==='type' && callArgs.append===true) {
+        callName='append_text';
+        const {append:_append,...rest}=callArgs;
+        callArgs=rest;
+      }
+      // 2*(3.5s sync + 12s tab wait) + 10s inspect + 90s approval + 30s upload + margin.
+      const timeout=callName==='upload_file'?170000:30000;
+      try{return await connectionRequest(connection,'/call',{name:callName,args:callArgs},timeout);}
       catch{throw new Error('Safari bridge connection lost; outcome unknown. Inspect before retrying an action.');}
     },
     status:()=>connectionRequest(connection,'/status',{},1500),

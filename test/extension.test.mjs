@@ -229,11 +229,16 @@ test('content lists contenteditable roots and hidden file inputs, handles rich p
     const t = ev.clipboardData.getData('text/plain');
     this.pasted = t;
     if (this.rejectPaste) return;
-    this.textContent = lastRange?.collapsed ? (this.textContent || '') + t : t;
+    const next = lastRange?.collapsed ? (this.innerText || this.textContent || '') + t : t;
+    // Mirror block-rendering editors (Draft.js/Lexical/composer fixture) where
+    // divs concatenate in textContent while innerText preserves newlines.
+    this.innerText = next;
+    this.textContent = next.replace(/\n/g, '');
+    this.innerHTML = next.split('\n').map(line => `<div>${line}</div>`).join('');
    }
    if(ev.type==='beforeinput' && ev.inputType==='deleteContentBackward'){
     ev.preventDefault();
-    if (!this.rejectClear) this.textContent = '';
+    if (!this.rejectClear) { this.textContent = ''; this.innerText = ''; this.innerHTML = ''; }
    }
   }
  });
@@ -319,15 +324,20 @@ test('content lists contenteditable roots and hidden file inputs, handles rich p
   assert.equal(hiddenFileEntry?.hidden, true);
   assert.equal(hiddenFileEntry?.accept, 'video/mp4,image/png');
 
-  await command('type',{handle:richEntry.handle,text:'Line one\nLine two'});
-  assert.equal(rich.textContent, 'Line one\nLine two');
+  await command('type',{handle:richEntry.handle,text:'AB'});
+  assert.equal(rich.innerText, 'AB');
+  // Replacing "AB" with "A\nB" keeps textContent === "AB" in block-rendering editors,
+  // but innerText and innerHTML change so the edit must succeed.
+  await command('type',{handle:richEntry.handle,text:'A\nB'});
+  assert.equal(rich.innerText, 'A\nB');
+  assert.equal(rich.textContent, 'AB');
   assert.equal(lastRange.collapsed, false);
   assert.equal(execInsertCalls.length, 0);
 
   await command('append_text',{handle:richEntry.handle,text:' #launch'});
   assert.equal(lastRange.collapsed, true);
   assert.equal(lastRange.toStart, false);
-  assert.equal(rich.textContent, 'Line one\nLine two #launch');
+  assert.equal(rich.innerText, 'A\nB #launch');
 
   // Paste rejection by editor must fail instead of returning {typed:true}.
   rich.rejectPaste = true;

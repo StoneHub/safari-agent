@@ -172,8 +172,13 @@
   const typeContentEditable = async (el, text, {append = false} = {}) => {
     el.scrollIntoView?.({block:'center',inline:'center'});
     el.focus?.();
-    const beforeText = el.textContent || '';
-    const hadText = beforeText.length > 0;
+    const snapshot = () => ({
+      inner: typeof el.innerText === 'string' ? el.innerText : '',
+      text: el.textContent || '',
+      html: typeof el.innerHTML === 'string' ? el.innerHTML : ''
+    });
+    const before = snapshot();
+    const hadText = before.text.length > 0 || before.inner.length > 0;
     if (typeof document.createRange === 'function' && typeof globalThis.getSelection === 'function') {
       const range = document.createRange();
       range.selectNodeContents(el);
@@ -188,9 +193,9 @@
     const InputEv = typeof InputEvent === 'function' ? InputEvent : Event;
     if (text === '') {
       if (append || !hadText) return;
-      const before = new InputEv('beforeinput',{bubbles:true,cancelable:true,inputType:'deleteContentBackward',data:null});
-      el.dispatchEvent(before);
-      if (before.defaultPrevented) {
+      const beforeEv = new InputEv('beforeinput',{bubbles:true,cancelable:true,inputType:'deleteContentBackward',data:null});
+      el.dispatchEvent(beforeEv);
+      if (beforeEv.defaultPrevented) {
         await new Promise(resolve => setTimeout(resolve,0));
         if ((el.textContent || '').length > 0) throw new Error('Editor did not accept text clearing');
         return;
@@ -203,7 +208,12 @@
       if ((el.textContent || '').length > 0) throw new Error('Editor did not accept text clearing');
       return;
     }
-    const unchanged = () => (el.textContent || '') === beforeText && (append || beforeText !== text);
+    const unchanged = () => {
+      const after = snapshot();
+      const same = after.inner === before.inner && after.text === before.text && after.html === before.html;
+      if (!same) return false;
+      return append || (before.inner !== text && before.text !== text);
+    };
     let handled = false;
     // Draft.js, Lexical, Quill and ProseMirror handle paste with clipboardData,
     // preserving multi-line paragraphs and updating internal editor state atomically.

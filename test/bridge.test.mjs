@@ -323,10 +323,21 @@ test('upload_file gates on user approval, rechecks document grant, and serves si
  while (approvalRequests.length < 3) await new Promise(r => setTimeout(r, 10));
  // Simulate MV3 background suspension (>5s stale lastSync) during approval; post-approval wake restores sync.
  broker.lastSync = Date.now() - 6000;
- onWake = () => { onWake = null; setTimeout(() => { void postSync([navigatedTab]); }, 15); };
+ let wakeSynced;
+ const wakeDone = new Promise(resolve => {
+  onWake = () => {
+   onWake = null;
+   setTimeout(async () => {
+    wakeSynced = await postSync([navigatedTab]);
+    resolve();
+   }, 15);
+  };
+ });
  releaseGate();
  approvalGate = null;
- cmd = await waitForCommand([navigatedTab], 'upload_file');
+ await wakeDone;
+ assert.ok(wakeSynced, 'post-approval wake triggered a fresh sync');
+ cmd = wakeSynced.commands[0]?.name === 'upload_file' ? wakeSynced.commands[0] : await waitForCommand([navigatedTab], 'upload_file');
  const [staged1, staged2] = cmd.args.files;
  assert.equal(staged1.size, mediaBytes.length);
  assert.equal(staged2.size, thumbBytes.length);
