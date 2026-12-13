@@ -172,13 +172,13 @@
   const typeContentEditable = async (el, text, {append = false} = {}) => {
     el.scrollIntoView?.({block:'center',inline:'center'});
     el.focus?.();
-    const snapshot = () => ({
-      inner: typeof el.innerText === 'string' ? el.innerText : '',
-      text: el.textContent || '',
-      html: typeof el.innerHTML === 'string' ? el.innerHTML : ''
-    });
-    const before = snapshot();
-    const hadText = before.text.length > 0 || before.inner.length > 0;
+    const renderedText = () => {
+      const raw = el.textContent || '';
+      if (typeof el.innerText === 'string' && (el.innerText.length > 0 || raw.length === 0)) return el.innerText;
+      return raw;
+    };
+    const before = renderedText();
+    const hadText = before.length > 0;
     if (typeof document.createRange === 'function' && typeof globalThis.getSelection === 'function') {
       const range = document.createRange();
       range.selectNodeContents(el);
@@ -197,22 +197,20 @@
       el.dispatchEvent(beforeEv);
       if (beforeEv.defaultPrevented) {
         await new Promise(resolve => setTimeout(resolve,0));
-        if ((el.textContent || '').length > 0) throw new Error('Editor did not accept text clearing');
+        if (renderedText().length > 0) throw new Error('Editor did not accept text clearing');
         return;
       }
       let cleared = typeof document.execCommand === 'function' && document.execCommand('delete',false) === true;
-      if (!cleared || (el.textContent || '').length > 0) {
+      if (!cleared || renderedText().length > 0) {
         el.textContent = '';
         el.dispatchEvent(new InputEv('input',{bubbles:true,inputType:'deleteContentBackward',data:null}));
       }
-      if ((el.textContent || '').length > 0) throw new Error('Editor did not accept text clearing');
+      if (renderedText().length > 0) throw new Error('Editor did not accept text clearing');
       return;
     }
     const unchanged = () => {
-      const after = snapshot();
-      const same = after.inner === before.inner && after.text === before.text && after.html === before.html;
-      if (!same) return false;
-      return append || (before.inner !== text && before.text !== text);
+      const after = renderedText();
+      return after === before && (append || before !== text);
     };
     let handled = false;
     // Draft.js, Lexical, Quill and ProseMirror handle paste with clipboardData,

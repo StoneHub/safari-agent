@@ -228,7 +228,7 @@ test('content lists contenteditable roots and hidden file inputs, handles rich p
     ev.preventDefault();
     const t = ev.clipboardData.getData('text/plain');
     this.pasted = t;
-    if (this.rejectPaste) return;
+    if (this.rejectPaste) { this.innerHTML = `<div class="rejected">${this.innerHTML || ''}</div>`; return; }
     const next = lastRange?.collapsed ? (this.innerText || this.textContent || '') + t : t;
     // Mirror block-rendering editors (Draft.js/Lexical/composer fixture) where
     // divs concatenate in textContent while innerText preserves newlines.
@@ -339,9 +339,14 @@ test('content lists contenteditable roots and hidden file inputs, handles rich p
   assert.equal(lastRange.toStart, false);
   assert.equal(rich.innerText, 'A\nB #launch');
 
-  // Paste rejection by editor must fail instead of returning {typed:true}.
+  // Paste rejection by editor must fail even if markup changes (e.g. CSS class)
+  // or flattened textContent happens to match the requested text ("A\nB" -> "AB").
   rich.rejectPaste = true;
-  await assert.rejects(command('type',{handle:richEntry.handle,text:'ignored'}),/did not accept/);
+  await assert.rejects(command('type',{handle:richEntry.handle,text:'XYZ'}),/did not accept/);
+  rich.rejectPaste = false;
+  await command('type',{handle:richEntry.handle,text:'A\nB'});
+  rich.rejectPaste = true;
+  await assert.rejects(command('type',{handle:richEntry.handle,text:'AB'}),/did not accept/);
   rich.rejectPaste = false;
 
   // Managed clear via beforeinput clears state; ignored clear fails.

@@ -324,12 +324,12 @@ test('upload_file gates on user approval, rechecks document grant, and serves si
  // Simulate MV3 background suspension (>5s stale lastSync) during approval; post-approval wake restores sync.
  broker.lastSync = Date.now() - 6000;
  let wakeSynced;
- const wakeDone = new Promise(resolve => {
+ const wakeDone = new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('Timed out waiting for post-approval wake')), 2000);
   onWake = () => {
    onWake = null;
-   setTimeout(async () => {
-    wakeSynced = await postSync([navigatedTab]);
-    resolve();
+   setTimeout(() => {
+    postSync([navigatedTab]).then(res => { clearTimeout(timer); wakeSynced = res; resolve(); }, err => { clearTimeout(timer); reject(err); });
    }, 15);
   };
  });
