@@ -121,8 +121,9 @@ test('click and type accept exactly one target', async () => {
  await assert.rejects(broker.call('click',{tabId:1,selector:7}),/exactly one/);
  await assert.rejects(broker.call('type',{tabId:1,text:'x'}),/exactly one/);
  await assert.rejects(broker.call('type',{tabId:1,selector:'#name'}),/Text/);
+ await assert.rejects(broker.call('type',{tabId:1,selector:'#name',text:'Ada',append:'yes'}),/boolean/);
  for (const args of [{handle:'h'},{selector:'[role=tab]'},{text:'DNS'}]) broker.call('click',{tabId:1,...args}).catch(()=>{});
- broker.call('type',{tabId:1,selector:'#name',text:'Ada'}).catch(()=>{});
+ broker.call('type',{tabId:1,selector:'#name',text:'Ada',append:true}).catch(()=>{});
  assert.deepEqual(broker.sync([fixture]).map(job => job.name),['click','click','click','type']);
  broker.close();
 });

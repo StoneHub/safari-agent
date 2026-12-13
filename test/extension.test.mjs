@@ -235,68 +235,96 @@ test('content lists contenteditable roots and hidden file inputs, handles rich p
  const singleFile = makeNode({
   tagName:'INPUT', type:'file', accept:'.txt', multiple:false, attrs:{}
  });
- const secret = makeNode({ tagName:'INPUT', type:'password', attrs:{'aria-label':'Password'} });
- const nodes = [rich, richChild, plain, readonlyEditable, hiddenFile, singleFile, secret];
+  const secret = makeNode({ tagName:'INPUT', type:'password', attrs:{'aria-label':'Password'} });
+  const textInput = makeNode({ tagName:'INPUT', type:'text', value:'Draft', attrs:{'aria-label':'Title'} });
+  const selectEl = makeNode({ tagName:'SELECT', options:[{text:'One',value:'1',disabled:false}], attrs:{'aria-label':'Pick'} });
+  const nodes = [rich, richChild, plain, readonlyEditable, hiddenFile, singleFile, secret, textInput, selectEl];
 
- class MockDataTransfer {
-  #data = new Map();
-  items = { list:[], add(f){ this.list.push(f); } };
-  setData(k,v){ this.#data.set(k,v); }
-  getData(k){ return this.#data.get(k) || ''; }
-  get files(){ return this.items.list; }
- }
- class MockClipboardEvent extends Event {
-  constructor(type, init={}){ super(type, init); this.clipboardData = init.clipboardData || null; }
- }
- class MockInputEvent extends Event {
-  constructor(type, init={}){ super(type, init); this.inputType = init.inputType; this.data = init.data; }
- }
- let execInsertCalls = [];
- const doc = {
-  title:'Composer', body:{innerText:'Composer page'},
-  querySelectorAll: selector => {
-   if (selector === '#media-upload') return [hiddenFile];
-   if (selector === '#single-upload') return [singleFile];
-   if (selector === '#secret') return [secret];
-   return nodes;
-  },
-  execCommand: (cmd, _, val) => {
-   if (cmd === 'insertText' && plain.focused) { execInsertCalls.push(val); plain.textContent = val; return true; }
-   return false;
+  class MockDataTransfer {
+   #data = new Map();
+   items = { list:[], add(f){ this.list.push(f); } };
+   setData(k,v){ this.#data.set(k,v); }
+   getData(k){ return this.#data.get(k) || ''; }
+   get files(){ return this.items.list; }
   }
- };
- const context = {
-  crypto:{randomUUID}, atob, Uint8Array, File, Event,
-  DataTransfer: MockDataTransfer, ClipboardEvent: MockClipboardEvent, InputEvent: MockInputEvent,
-  setTimeout, clearTimeout,
-  browser:{runtime:{onMessage:{addListener:f=>listener=f}}},
-  document:doc, location:{href:'https://x.test/compose'},
-  getComputedStyle:()=>({visibility:'visible'})
- };
- vm.runInNewContext(content,context);
- const id = await listener({kind:'identify'});
- const command = (name,args,document=id) => listener({kind:'agent-command',document,command:{name,args}});
+  class MockClipboardEvent extends Event {
+   constructor(type, init={}){ super(type, init); this.clipboardData = init.clipboardData || null; }
+  }
+  class MockInputEvent extends Event {
+   constructor(type, init={}){ super(type, init); this.inputType = init.inputType; this.data = init.data; }
+  }
+  let execInsertCalls = [], lastRange = null;
+  const doc = {
+   title:'Composer', body:{innerText:'Composer page'},
+   createRange: () => ({
+    collapsed: false,
+    selectNodeContents(node){ this.node = node; this.collapsed = false; },
+    collapse(toStart){ this.collapsed = true; this.toStart = toStart; }
+   }),
+   dispatchEvent(){},
+   querySelectorAll: selector => {
+    if (selector === '#media-upload') return [hiddenFile];
+    if (selector === '#single-upload') return [singleFile];
+    if (selector === '#secret') return [secret];
+    return nodes;
+   },
+   execCommand: (cmd, _, val) => {
+    if (cmd === 'insertText' && plain.focused) {
+     execInsertCalls.push({val, collapsed: lastRange?.collapsed});
+     plain.textContent = lastRange?.collapsed ? (plain.textContent || '') + val : val;
+     return true;
+    }
+    return false;
+   }
+  };
+  class MockHTMLInputElement { set value(v){ this._v = v; } get value(){ return this._v ?? ''; } }
+  Object.defineProperty(textInput, 'value', { get(){ return this._v ?? 'Draft'; }, set(v){ this._v = v; }, configurable:true });
+  const context = {
+   crypto:{randomUUID}, atob, Uint8Array, File, Event, HTMLInputElement: MockHTMLInputElement,
+   DataTransfer: MockDataTransfer, ClipboardEvent: MockClipboardEvent, InputEvent: MockInputEvent,
+   getSelection: () => ({ removeAllRanges(){}, addRange(r){ lastRange = r; } }),
+   setTimeout, clearTimeout,
+   browser:{runtime:{onMessage:{addListener:f=>listener=f}}},
+   document:doc, location:{href:'https://x.test/compose'},
+   getComputedStyle:()=>({visibility:'visible'})
+  };
+  vm.runInNewContext(content,context);
+  const id = await listener({kind:'identify'});
+  const command = (name,args,document=id) => listener({kind:'agent-command',document,command:{name,args}});
 
- const page = await command('read_page',{});
- assert.equal(page.elements.filter(e => e.contentEditable).length, 3);
- const richEntry = page.elements.find(e => e.label === 'Post text');
- const plainEntry = page.elements.find(e => e.label === 'Notes');
- const readonlyEntry = page.elements.find(e => e.label === 'Locked');
- const hiddenFileEntry = page.elements.find(e => e.type === 'file' && e.multiple);
- const singleFileEntry = page.elements.find(e => e.type === 'file' && !e.multiple);
- const secretEntry = page.elements.find(e => e.type === 'password');
- assert.ok(richEntry?.contentEditable);
- assert.ok(plainEntry?.contentEditable);
- assert.equal(hiddenFileEntry?.hidden, true);
- assert.equal(hiddenFileEntry?.accept, 'video/mp4,image/png');
+  const page = await command('read_page',{});
+  assert.equal(page.elements.filter(e => e.contentEditable).length, 3);
+  const richEntry = page.elements.find(e => e.label === 'Post text');
+  const plainEntry = page.elements.find(e => e.label === 'Notes');
+  const readonlyEntry = page.elements.find(e => e.label === 'Locked');
+  const hiddenFileEntry = page.elements.find(e => e.type === 'file' && e.multiple);
+  const singleFileEntry = page.elements.find(e => e.type === 'file' && !e.multiple);
+  const secretEntry = page.elements.find(e => e.type === 'password');
+  const titleEntry = page.elements.find(e => e.label === 'Title');
+  const pickEntry = page.elements.find(e => e.label === 'Pick');
+  assert.ok(richEntry?.contentEditable);
+  assert.ok(plainEntry?.contentEditable);
+  assert.equal(hiddenFileEntry?.hidden, true);
+  assert.equal(hiddenFileEntry?.accept, 'video/mp4,image/png');
 
- await command('type',{handle:richEntry.handle,text:'Line one\nLine two'});
- assert.equal(rich.pasted, 'Line one\nLine two');
- assert.equal(execInsertCalls.length, 0);
+  await command('type',{handle:richEntry.handle,text:'Line one\nLine two'});
+  assert.equal(rich.pasted, 'Line one\nLine two');
+  assert.equal(lastRange.collapsed, false);
+  assert.equal(execInsertCalls.length, 0);
 
- await command('type',{handle:plainEntry.handle,text:'Plain note'});
- assert.deepEqual(execInsertCalls, ['Plain note']);
- assert.equal(plain.textContent, 'Plain note');
+  await command('type',{handle:richEntry.handle,text:' #launch',append:true});
+  assert.equal(lastRange.collapsed, true);
+  assert.equal(lastRange.toStart, false);
+  assert.equal(rich.pasted, ' #launch');
+
+  await command('type',{handle:plainEntry.handle,text:'Plain note'});
+  assert.equal(plain.textContent, 'Plain note');
+  await command('type',{handle:plainEntry.handle,text:' + extra',append:true});
+  assert.equal(plain.textContent, 'Plain note + extra');
+
+  await command('type',{handle:titleEntry.handle,text:' v2',append:true});
+  assert.equal(textInput.value, 'Draft v2');
+  await assert.rejects(command('type',{handle:pickEntry.handle,text:'One',append:true}),/not supported on <select>/);
 
  await assert.rejects(command('type',{handle:readonlyEntry.handle,text:'nope'}),/cannot be edited/);
  await assert.rejects(command('type',{handle:secretEntry.handle,text:'nope'}),/cannot be edited/);

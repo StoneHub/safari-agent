@@ -52,7 +52,14 @@
     event.preventDefault();
     pasteCount++;
     const text = event.clipboardData?.getData('text/plain') || '';
-    editorBlocks = text.split('\n');
+    const sel = window.getSelection();
+    if (sel?.isCollapsed && editorBlocks.length) {
+      const parts = text.split('\n');
+      editorBlocks[editorBlocks.length - 1] += parts[0];
+      if (parts.length > 1) editorBlocks.push(...parts.slice(1));
+    } else {
+      editorBlocks = text.split('\n');
+    }
     renderRich();
   });
 

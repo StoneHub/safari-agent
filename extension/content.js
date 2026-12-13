@@ -169,22 +169,24 @@
     clearTimeout(state.timer);
     transfers.delete(id);
   };
-  const typeContentEditable = async (el, text) => {
+  const typeContentEditable = async (el, text, {append = false} = {}) => {
     el.scrollIntoView?.({block:'center',inline:'center'});
     el.focus?.();
     const hadText = Boolean((el.textContent || '').length);
     if (typeof document.createRange === 'function' && typeof globalThis.getSelection === 'function') {
       const range = document.createRange();
       range.selectNodeContents(el);
+      if (append) range.collapse(false);
       const selection = globalThis.getSelection();
       selection?.removeAllRanges();
       selection?.addRange(range);
       document.dispatchEvent?.(new Event('selectionchange'));
-      // Allow Draft.js / Lexical to synchronize internal selection state before replacing existing text.
+      // Allow Draft.js / Lexical to synchronize internal selection state before replacing or appending to existing text.
       if (hadText) await new Promise(resolve => setTimeout(resolve,16));
     }
     const InputEv = typeof InputEvent === 'function' ? InputEvent : Event;
     if (text === '') {
+      if (append) return;
       let cleared = typeof document.execCommand === 'function' && document.execCommand('delete',false) === true;
       if (!cleared || (el.textContent || '').length > 0) {
         const before = new InputEv('beforeinput',{bubbles:true,cancelable:true,inputType:'deleteContentBackward',data:null});
@@ -215,7 +217,7 @@
       const before = new InputEv('beforeinput',{bubbles:true,cancelable:true,inputType:'insertText',data:text});
       el.dispatchEvent(before);
       if (!before.defaultPrevented) {
-        el.textContent = text;
+        el.textContent = append ? (el.textContent || '') + text : text;
         el.dispatchEvent(new InputEv('input',{bubbles:true,inputType:'insertText',data:text}));
       }
     }
@@ -326,7 +328,10 @@
       if (name === 'type') {
         const el = target({handle:args.handle,selector:args.selector});
         if (typeof args.text !== 'string' || args.text.length > 10000) throw new Error('Invalid text');
+        if (args.append !== undefined && typeof args.append !== 'boolean') throw new Error('Invalid append flag');
+        const append = args.append === true;
         if (el.tagName === 'SELECT') {
+          if (append) throw new Error('append is not supported on <select> elements');
           const wanted = clean(args.text);
           const option = [...el.options].find(o => clean(o.text) === wanted) || [...el.options].find(o => o.value === args.text);
           if (!option || option.disabled) throw new Error('No matching enabled option; read page for option labels');
@@ -336,12 +341,13 @@
         }
         if (isEditable(el)) {
           if (el.getAttribute?.('aria-readonly') === 'true') throw new Error('Field cannot be edited by agent');
-          await typeContentEditable(el,args.text);
+          await typeContentEditable(el,args.text,{append});
           return {typed:true};
         }
         if (!['INPUT','TEXTAREA'].includes(el.tagName) || el.readOnly || ['password','file','hidden'].includes(el.type)) throw new Error('Field cannot be edited by agent');
         const proto = el.tagName === 'INPUT' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
-        Object.getOwnPropertyDescriptor(proto,'value').set.call(el,args.text);
+        const nextValue = append ? (el.value || '') + args.text : args.text;
+        Object.getOwnPropertyDescriptor(proto,'value').set.call(el,nextValue);
         el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
         return {typed:true};
       }

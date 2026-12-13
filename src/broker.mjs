@@ -79,6 +79,7 @@ export class Broker {
       if (name === 'click' && ((args.text ?? '').length > 500 || (args.selector ?? '').length > 1000)) throw new Error('Click text is limited to 500 characters and selectors to 1000');
       if (['type','inspect_file_input','upload_file'].includes(name) && (args.selector ?? '').length > 1000) throw new Error('Selector is limited to 1000 characters');
       if (name === 'type' && (typeof args.text !== 'string' || args.text.length > 10000)) throw new Error('Text must be at most 10000 characters');
+      if (name === 'type' && args.append !== undefined && typeof args.append !== 'boolean') throw new Error('append must be a boolean');
       if (name === 'upload_file' && (!Array.isArray(args.files) || args.files.length < 1 || args.files.length > 10 || typeof expectedGrantId !== 'string' || !expectedGrantId)) throw new Error('Staged upload files and approved grant required');
       if (expectedGrantId !== undefined) return this.enqueue(name,args,timeout,expectedGrantId);
       // Queue synchronously when the tab is listed, so the command binds to the
