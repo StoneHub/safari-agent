@@ -25,7 +25,7 @@ export class Broker {
   connectionId = null; sequence = -1; retiredConnections = new Set(); seen = new Map();
   // A tab leaves the list while its next document loads after navigation.
   // Calls for a recently listed tab wait this long for it to return.
-  constructor({tabWait = 12000, recentTab = 60000} = {}) { this.tabWait = tabWait; this.recentTab = recentTab; }
+  constructor({tabWait = 12000, recentTab = 60000, onStop} = {}) { this.tabWait = tabWait; this.recentTab = recentTab; this.onStop = onStop; }
   sync(tabs, results = [], metadata) {
     if (metadata) {
       const {connectionId,sequence,stopped,diagnostics}=metadata;
@@ -37,6 +37,7 @@ export class Broker {
       if (sequence <= this.sequence) return [];
       this.sequence=sequence;
       this.stopped=stopped===true;
+      if (this.stopped) this.onStop?.();
       this.diagnostics=!this.stopped && validDiagnostics(diagnostics) ? diagnostics : null;
     }
     this.lastSync = Date.now();
@@ -59,25 +60,37 @@ export class Broker {
     const queued = this.queue; this.queue = [];
     return queued.filter(c => this.pending.has(c.id));
   }
-  call(name, args = {}, timeout = 10000) {
+  getTab(tabId) {
+    if (Date.now() - this.lastSync > 5000) this.tabs = [];
+    return this.tabs.find(t => t.id === tabId) || null;
+  }
+  isGrantActive(tabId, grantId, url) {
+    if (this.stopped || Date.now() - this.lastSync > 5000) return false;
+    return this.tabs.some(t => t.id === tabId && t.grantId === grantId && (!url || t.url === url));
+  }
+  call(name, args = {}, timeout = 10000, expectedGrantId) {
     try {
       if (Date.now() - this.lastSync > 5000) this.tabs = [];
       if (name === 'list_tabs') return Promise.resolve(this.tabs.map(({id,url,title}) => ({id,url,title})));
-      if (!['read_page','click','type','navigate'].includes(name)) throw new Error('Unknown tool');
+      if (!['read_page','click','type','navigate','inspect_file_input','upload_file'].includes(name)) throw new Error('Unknown tool');
       if (name === 'navigate' && !/^https?:\/\//.test(args.url || '')) throw new Error('Only HTTP(S) navigation allowed');
       if (name === 'click' && !(exactlyOne(args.handle,args.selector,args.text) && [args.handle,args.selector,args.text].every(v => v === undefined || typeof v === 'string'))) throw new Error('Element handle, selector or text required (exactly one)');
-      if (name === 'type' && !(exactlyOne(args.handle,args.selector) && [args.handle,args.selector].every(v => v === undefined || typeof v === 'string'))) throw new Error('Element handle or selector required (exactly one)');
+      if (['type','inspect_file_input','upload_file'].includes(name) && !(exactlyOne(args.handle,args.selector) && [args.handle,args.selector].every(v => v === undefined || typeof v === 'string'))) throw new Error('Element handle or selector required (exactly one)');
       if (name === 'click' && ((args.text ?? '').length > 500 || (args.selector ?? '').length > 1000)) throw new Error('Click text is limited to 500 characters and selectors to 1000');
+      if (['type','inspect_file_input','upload_file'].includes(name) && (args.selector ?? '').length > 1000) throw new Error('Selector is limited to 1000 characters');
       if (name === 'type' && (typeof args.text !== 'string' || args.text.length > 10000)) throw new Error('Text must be at most 10000 characters');
+      if (name === 'upload_file' && (!Array.isArray(args.files) || args.files.length < 1 || args.files.length > 10 || typeof expectedGrantId !== 'string' || !expectedGrantId)) throw new Error('Staged upload files and approved grant required');
+      if (expectedGrantId !== undefined) return this.enqueue(name,args,timeout,expectedGrantId);
       // Queue synchronously when the tab is listed, so the command binds to the
       // grant current at call time; otherwise wait for a recently listed tab.
       if (this.tabs.some(t => t.id === args.tabId)) return this.enqueue(name,args,timeout);
       return this.waitForTab(args.tabId).then(() => this.enqueue(name,args,timeout));
     } catch (error) { return Promise.reject(error); }
   }
-  enqueue(name, args, timeout) {
+  enqueue(name, args, timeout, expectedGrantId) {
     const tab = this.tabs.find(t => t.id === args.tabId);
     if (!tab) return Promise.reject(new Error('Tab is unavailable: check Safari website permission and Stop status'));
+    if (expectedGrantId !== undefined && tab.grantId !== expectedGrantId) return Promise.reject(new Error('Tab access revoked or document replaced'));
     if (this.pending.size >= 16) return Promise.reject(new Error('Queue full'));
     return new Promise((resolve, reject) => {
       const id = randomUUID();

@@ -9,10 +9,120 @@ private final class AppWakeResult: @unchecked Sendable {
     func value() -> Int32? { lock.lock(); defer { lock.unlock() }; return code }
 }
 
+private struct UploadFileMeta {
+    let name: String
+    let path: String
+    let size: Int64
+    let mimeType: String
+}
+
+private struct UploadApprovalRequest {
+    let origin: String
+    let url: String
+    let tabTitle: String
+    let files: [UploadFileMeta]
+}
+
+private func parseUploadRequest() -> UploadApprovalRequest? {
+    var data = Data()
+    while data.count < 65537 {
+        let chunk = (try? FileHandle.standardInput.read(upToCount: 65537 - data.count)) ?? Data()
+        if chunk.isEmpty { break }
+        data.append(chunk)
+    }
+    guard !data.isEmpty, data.count <= 65536,
+          let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let version = json["version"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID(),
+          version.intValue == 1,
+          let origin = json["origin"] as? String,
+          origin.hasPrefix("http://") || origin.hasPrefix("https://"),
+          let url = json["url"] as? String,
+          url.hasPrefix("http://") || url.hasPrefix("https://"),
+          let rawFiles = json["files"] as? [[String: Any]],
+          !rawFiles.isEmpty, rawFiles.count <= 10 else {
+        return nil
+    }
+    let tabTitle = (json["tabTitle"] as? String) ?? ""
+    var files: [UploadFileMeta] = []
+    for item in rawFiles {
+        guard let name = item["name"] as? String, !name.isEmpty,
+              let path = item["path"] as? String, path.hasPrefix("/"),
+              let sizeNum = item["size"] as? NSNumber,
+              CFGetTypeID(sizeNum) != CFBooleanGetTypeID(),
+              sizeNum.int64Value > 0,
+              let mimeType = item["mimeType"] as? String, !mimeType.isEmpty else {
+            return nil
+        }
+        files.append(UploadFileMeta(name: name, path: path, size: sizeNum.int64Value, mimeType: mimeType))
+    }
+    return UploadApprovalRequest(origin: origin, url: url, tabTitle: tabTitle, files: files)
+}
+
+private func formatByteSize(_ bytes: Int64) -> String {
+    let formatter = ByteCountFormatter()
+    formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+    formatter.countStyle = .file
+    return formatter.string(fromByteCount: bytes)
+}
+
+private func truncate(_ value: String, limit: Int) -> String {
+    value.count <= limit ? value : String(value.prefix(limit - 1)) + "…"
+}
+
+@MainActor
+private func runConfirmUpload() -> Int32 {
+    guard let request = parseUploadRequest() else {
+        FileHandle.standardOutput.write(Data("{\"approved\":false}\n".utf8))
+        return 2
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.activate(ignoringOtherApps: true)
+
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.icon = app.applicationIconImage
+    let countText = request.files.count == 1 ? "1 local file" : "\(request.files.count) local files"
+    alert.messageText = "Allow Safari Agent to upload \(countText) to \(request.origin)?"
+
+    var lines: [String] = []
+    lines.append("Site: \(truncate(request.url, limit: 160))")
+    if !request.tabTitle.isEmpty {
+        lines.append("Tab: \(truncate(request.tabTitle, limit: 120))")
+    }
+    lines.append("")
+    for file in request.files {
+        lines.append("• \(file.name) (\(formatByteSize(file.size)), \(file.mimeType))")
+        lines.append("  \(file.path)")
+    }
+    lines.append("")
+    lines.append("Only allow this if you asked an agent to upload these files to this site.")
+    alert.informativeText = lines.joined(separator: "\n")
+
+    // Cancel is the first/default button so accidental Return or Escape never approves.
+    let cancelButton = alert.addButton(withTitle: "Cancel")
+    cancelButton.keyEquivalent = "\u{1b}"
+    let allowButton = alert.addButton(withTitle: "Allow Upload")
+    allowButton.keyEquivalent = ""
+
+    alert.window.level = .floating
+    let response = alert.runModal()
+    let approved = (response == .alertSecondButtonReturn)
+    let payload = approved ? "{\"approved\":true}\n" : "{\"approved\":false}\n"
+    FileHandle.standardOutput.write(Data(payload.utf8))
+    return 0
+}
+
 @main
 enum AppEntry {
     @MainActor
     static func main() {
+        if CommandLine.arguments.contains("--confirm-upload") {
+            guard CommandLine.arguments.count == 2,
+                  Bundle.main.bundleIdentifier == "app.stonehub.safari-agent" else { exit(4) }
+            exit(runConfirmUpload())
+        }
         if CommandLine.arguments.contains("--bridge-wake") {
             guard CommandLine.arguments.count == 2,
                   Bundle.main.bundleIdentifier == "app.stonehub.safari-agent" else { exit(4) }

@@ -119,6 +119,64 @@ async function connect(epoch) {
   invalidateDiscovery();
   return pairing;
 }
+const UPLOAD_CHUNK_BYTES = 512 * 1024;
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+async function performUpload(tabId, grant, command, connection, epoch) {
+  const args = command.args || {};
+  const files = Array.isArray(args.files) ? args.files : [];
+  if (files.length < 1 || files.length > 10) throw new Error('Invalid upload file list');
+  const transferId = crypto.randomUUID();
+  const metadata = files.map(f => ({
+    name: f.name,
+    mimeType: f.mimeType,
+    size: f.size,
+    lastModified: f.lastModified,
+    totalChunks: Math.ceil(f.size / UPLOAD_CHUNK_BYTES)
+  }));
+  const stillAllowed = () => current(epoch) && grants.get(tabId) === grant;
+  await browser.tabs.sendMessage(tabId,{kind:'agent-upload-begin',document:grant.document,transferId,target:{handle:args.handle,selector:args.selector},files:metadata});
+  try {
+    for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+      if (!stillAllowed()) throw new Error('Access stopped or document changed');
+      const file = files[fileIndex];
+      const uploadController = new AbortController();
+      controller = uploadController;
+      const timeout = setTimeout(() => uploadController.abort(),20000);
+      let response;
+      try {
+        response = await fetch(`http://127.0.0.1:${connection.port}/upload`,{
+          method:'POST',
+          headers:{'Content-Type':'application/json',Authorization:`Bearer ${connection.token}`},
+          body:JSON.stringify({uploadId:file.uploadId}),
+          signal:uploadController.signal
+        });
+      } finally {
+        clearTimeout(timeout);
+        if (controller === uploadController) controller = null;
+      }
+      if (!response.ok) throw new Error('Approved upload expired or unavailable');
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length !== file.size) throw new Error('Upload byte size mismatch');
+      const totalChunks = metadata[fileIndex].totalChunks;
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        if (!stillAllowed()) throw new Error('Access stopped or document changed');
+        const slice = bytes.subarray(chunkIndex * UPLOAD_CHUNK_BYTES,(chunkIndex + 1) * UPLOAD_CHUNK_BYTES);
+        await browser.tabs.sendMessage(tabId,{kind:'agent-upload-chunk',document:grant.document,transferId,fileIndex,chunkIndex,data:bytesToBase64(slice)});
+      }
+    }
+    if (!stillAllowed()) throw new Error('Access stopped or document changed');
+    return await browser.tabs.sendMessage(tabId,{kind:'agent-upload-commit',document:grant.document,transferId});
+  } catch (error) {
+    await browser.tabs.sendMessage(tabId,{kind:'agent-upload-abort',document:grant.document,transferId}).catch(() => {});
+    throw error;
+  }
+}
 async function sync() {
   if (!initialized || polling || (stopped && !pairing)) return;
   polling = true;
@@ -147,7 +205,7 @@ async function sync() {
     for (const command of data.commands) {
       if (!current(epoch)) break;
       try {
-        if (!['read_page','click','type','navigate'].includes(command.name)) throw new Error('Unsupported command');
+        if (!['read_page','click','type','navigate','inspect_file_input','upload_file'].includes(command.name)) throw new Error('Unsupported command');
         const tab = await browser.tabs.get(command.args?.tabId);
         const grant = grants.get(command.args?.tabId);
         if (!current(epoch)) throw new Error('Access stopped');
@@ -160,6 +218,8 @@ async function sync() {
           release(tab.id);
           await browser.tabs.update(tab.id,{url:command.args.url});
           result = {navigating:true,documentAccessRefreshing:true};
+        } else if (command.name === 'upload_file') {
+          result = await performUpload(tab.id,grant,command,connection,epoch);
         } else {
           result = await browser.tabs.sendMessage(tab.id,{kind:'agent-command',document:grant.document,command});
         }

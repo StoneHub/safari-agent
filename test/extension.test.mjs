@@ -24,7 +24,8 @@ async function harness(options={}) {
   scripting:{executeScript:async options=>{injections.push(options);}}
  };
  class Clock extends Date {static now(){return now;}}
- vm.runInNewContext(background,{browser,URL,AbortController,Date:Clock,crypto:{randomUUID},setTimeout,clearTimeout,setInterval:f=>interval=f,fetch:async(url,init)=>{
+ vm.runInNewContext(background,{browser,URL,AbortController,Date:Clock,crypto:{randomUUID},setTimeout,clearTimeout,setInterval:f=>interval=f,btoa,Uint8Array,fetch:async(url,init)=>{
+  if(options.fetchOverride){const overridden=await options.fetchOverride(url,init);if(overridden)return overridden;}
   requests.push({url,...JSON.parse(init.body)});const batch=commands;commands=[];
   if(holdFetch){const gate=holdFetch;holdFetch=null;await gate.promise;}
   return {ok:true,json:async()=>({commands:batch})};
@@ -206,4 +207,176 @@ test('content uses document-bound actual DOM nodes; stale documents/nodes and pa
  assert.equal((await command('read_page',{})).elements[0].handle,handle);
  node.type='password';await assert.rejects(command('type',{handle,text:'secret'}),/cannot be edited/);
  node.isConnected=false;await assert.rejects(command('click',{handle}),/Stale/);
+});
+
+test('content lists contenteditable roots and hidden file inputs, handles rich paste and plain fallbacks', async () => {
+ let listener;
+ const events = [];
+ const makeNode = (props) => ({
+  isConnected:true, disabled:false, innerText:'', textContent:'',
+  getClientRects:()=>[{}],
+  getAttribute(k){return this.attrs?.[k] ?? null;},
+  focus(){this.focused=true;},
+  scrollIntoView(){},
+  dispatchEvent(ev){events.push({node:this,ev}); if(this.onEvent) this.onEvent(ev); return !ev.defaultPrevented;},
+  ...props
+ });
+ const rich = makeNode({
+  tagName:'DIV', isContentEditable:true, attrs:{role:'textbox','aria-label':'Post text','data-placeholder':'What is happening?'},
+  onEvent(ev){ if(ev.type==='paste'){ ev.preventDefault(); this.pasted = ev.clipboardData.getData('text/plain'); this.textContent = this.pasted; } }
+ });
+ const richChild = makeNode({ tagName:'DIV', isContentEditable:true, parentElement:rich, attrs:{} });
+ const plain = makeNode({ tagName:'DIV', isContentEditable:true, attrs:{'data-placeholder':'Notes'} });
+ const readonlyEditable = makeNode({ tagName:'DIV', isContentEditable:true, attrs:{'aria-readonly':'true','aria-label':'Locked'} });
+ const hiddenFile = makeNode({
+  tagName:'INPUT', type:'file', accept:'video/mp4,image/png', multiple:true,
+  getClientRects:()=>[], attrs:{}
+ });
+ const singleFile = makeNode({
+  tagName:'INPUT', type:'file', accept:'.txt', multiple:false, attrs:{}
+ });
+ const secret = makeNode({ tagName:'INPUT', type:'password', attrs:{'aria-label':'Password'} });
+ const nodes = [rich, richChild, plain, readonlyEditable, hiddenFile, singleFile, secret];
+
+ class MockDataTransfer {
+  #data = new Map();
+  items = { list:[], add(f){ this.list.push(f); } };
+  setData(k,v){ this.#data.set(k,v); }
+  getData(k){ return this.#data.get(k) || ''; }
+  get files(){ return this.items.list; }
+ }
+ class MockClipboardEvent extends Event {
+  constructor(type, init={}){ super(type, init); this.clipboardData = init.clipboardData || null; }
+ }
+ class MockInputEvent extends Event {
+  constructor(type, init={}){ super(type, init); this.inputType = init.inputType; this.data = init.data; }
+ }
+ let execInsertCalls = [];
+ const doc = {
+  title:'Composer', body:{innerText:'Composer page'},
+  querySelectorAll: selector => {
+   if (selector === '#media-upload') return [hiddenFile];
+   if (selector === '#single-upload') return [singleFile];
+   if (selector === '#secret') return [secret];
+   return nodes;
+  },
+  execCommand: (cmd, _, val) => {
+   if (cmd === 'insertText' && plain.focused) { execInsertCalls.push(val); plain.textContent = val; return true; }
+   return false;
+  }
+ };
+ const context = {
+  crypto:{randomUUID}, atob, Uint8Array, File, Event,
+  DataTransfer: MockDataTransfer, ClipboardEvent: MockClipboardEvent, InputEvent: MockInputEvent,
+  setTimeout, clearTimeout,
+  browser:{runtime:{onMessage:{addListener:f=>listener=f}}},
+  document:doc, location:{href:'https://x.test/compose'},
+  getComputedStyle:()=>({visibility:'visible'})
+ };
+ vm.runInNewContext(content,context);
+ const id = await listener({kind:'identify'});
+ const command = (name,args,document=id) => listener({kind:'agent-command',document,command:{name,args}});
+
+ const page = await command('read_page',{});
+ assert.equal(page.elements.filter(e => e.contentEditable).length, 3);
+ const richEntry = page.elements.find(e => e.label === 'Post text');
+ const plainEntry = page.elements.find(e => e.label === 'Notes');
+ const readonlyEntry = page.elements.find(e => e.label === 'Locked');
+ const hiddenFileEntry = page.elements.find(e => e.type === 'file' && e.multiple);
+ const singleFileEntry = page.elements.find(e => e.type === 'file' && !e.multiple);
+ const secretEntry = page.elements.find(e => e.type === 'password');
+ assert.ok(richEntry?.contentEditable);
+ assert.ok(plainEntry?.contentEditable);
+ assert.equal(hiddenFileEntry?.hidden, true);
+ assert.equal(hiddenFileEntry?.accept, 'video/mp4,image/png');
+
+ await command('type',{handle:richEntry.handle,text:'Line one\nLine two'});
+ assert.equal(rich.pasted, 'Line one\nLine two');
+ assert.equal(execInsertCalls.length, 0);
+
+ await command('type',{handle:plainEntry.handle,text:'Plain note'});
+ assert.deepEqual(execInsertCalls, ['Plain note']);
+ assert.equal(plain.textContent, 'Plain note');
+
+ await assert.rejects(command('type',{handle:readonlyEntry.handle,text:'nope'}),/cannot be edited/);
+ await assert.rejects(command('type',{handle:secretEntry.handle,text:'nope'}),/cannot be edited/);
+ await assert.rejects(command('type',{handle:singleFileEntry.handle,text:'/etc/passwd'}),/cannot be edited/);
+
+ assert.deepEqual(JSON.parse(JSON.stringify(await command('inspect_file_input',{handle:hiddenFileEntry.handle,fileCount:2}))),{ok:true,multiple:true,accept:'video/mp4,image/png'});
+ assert.equal((await command('inspect_file_input',{handle:singleFileEntry.handle,fileCount:2})).ok,false);
+ assert.equal((await command('inspect_file_input',{handle:secretEntry.handle,fileCount:1})).ok,false);
+
+ const payload = Buffer.from('0123456789abcdef'.repeat(40));
+ const part1 = payload.subarray(0, 300).toString('base64');
+ const part2 = payload.subarray(300).toString('base64');
+ await listener({kind:'agent-upload-begin',document:id,transferId:'t1',target:{handle:hiddenFileEntry.handle},files:[{name:'clip.mp4',mimeType:'video/mp4',size:payload.length,lastModified:1700000000000,totalChunks:2}]});
+ await listener({kind:'agent-upload-chunk',document:id,transferId:'t1',fileIndex:0,chunkIndex:0,data:part1});
+ await listener({kind:'agent-upload-chunk',document:id,transferId:'t1',fileIndex:0,chunkIndex:1,data:part2});
+ const commit = await listener({kind:'agent-upload-commit',document:id,transferId:'t1'});
+ assert.deepEqual(JSON.parse(JSON.stringify(commit)),{uploaded:true,files:[{name:'clip.mp4',size:payload.length,mimeType:'video/mp4'}]});
+ assert.equal(hiddenFile.files.length, 1);
+ assert.equal(hiddenFile.files[0].name, 'clip.mp4');
+ assert.equal(hiddenFile.files[0].type, 'video/mp4');
+ assert.deepEqual(Buffer.from(await hiddenFile.files[0].arrayBuffer()), payload);
+ const fileEvents = events.filter(x => x.node === hiddenFile).map(x => x.ev.type);
+ assert.deepEqual(fileEvents, ['input', 'change']);
+});
+
+test('background chunks large approved uploads from /upload to content script and aborts on Stop', async () => {
+ const large = Buffer.alloc(600 * 1024, 0x42);
+ let uploadFetches = 0;
+ const h = await harness({
+  fetchOverride: async (url, init) => {
+   if (url.endsWith('/upload')) {
+    uploadFetches++;
+    assert.equal(JSON.parse(init.body).uploadId, 'f'.repeat(64));
+    return { ok: true, arrayBuffer: async () => large.buffer.slice(large.byteOffset, large.byteOffset + large.byteLength) };
+   }
+   return null;
+  }
+ });
+ h.commands([{
+  id: 'up-1',
+  name: 'upload_file',
+  args: {
+   tabId: 7,
+   selector: '#media-upload',
+   files: [{ uploadId: 'f'.repeat(64), name: 'clip.mp4', mimeType: 'video/mp4', size: large.length, lastModified: 1700000000000 }]
+  }
+ }]);
+ await h.tick();
+ assert.equal(uploadFetches, 1);
+ const kinds = h.sent.filter(m => m.kind.startsWith('agent-upload-')).map(m => m.kind);
+ assert.deepEqual(kinds, ['agent-upload-begin', 'agent-upload-chunk', 'agent-upload-chunk', 'agent-upload-commit']);
+ const chunks = h.sent.filter(m => m.kind === 'agent-upload-chunk').map(m => Buffer.from(m.data, 'base64'));
+ assert.deepEqual(Buffer.concat(chunks), large);
+
+ // Pressing Stop mid-upload aborts the transfer and sends agent-upload-abort.
+ const gate = deferred();
+ const h2 = await harness({
+  fetchOverride: async (url) => {
+   if (url.endsWith('/upload')) {
+    await gate.promise;
+    return { ok: true, arrayBuffer: async () => large.buffer.slice(large.byteOffset, large.byteOffset + large.byteLength) };
+   }
+   return null;
+  }
+ });
+ h2.commands([{
+  id: 'up-2',
+  name: 'upload_file',
+  args: {
+   tabId: 7,
+   selector: '#media-upload',
+   files: [{ uploadId: 'e'.repeat(64), name: 'clip.mp4', mimeType: 'video/mp4', size: large.length, lastModified: 1700000000000 }]
+  }
+ }]);
+ const running = h2.tick();
+ await flush();
+ await h2.send({ kind: 'stop' });
+ gate.resolve();
+ await running;
+ await flush();
+ assert.ok(h2.sent.some(m => m.kind === 'agent-upload-abort'));
+ assert.equal(h2.sent.filter(m => m.kind === 'agent-upload-commit').length, 0);
 });
