@@ -24,7 +24,8 @@ async function harness(options={}) {
   scripting:{executeScript:async options=>{injections.push(options);}}
  };
  class Clock extends Date {static now(){return now;}}
- vm.runInNewContext(background,{browser,URL,AbortController,Date:Clock,crypto:{randomUUID},setTimeout,clearTimeout,setInterval:f=>interval=f,fetch:async(url,init)=>{
+ vm.runInNewContext(background,{browser,URL,AbortController,Date:Clock,crypto:{randomUUID},setTimeout,clearTimeout,setInterval:f=>interval=f,btoa,Uint8Array,fetch:async(url,init)=>{
+  if(options.fetchOverride){const overridden=await options.fetchOverride(url,init);if(overridden)return overridden;}
   requests.push({url,...JSON.parse(init.body)});const batch=commands;commands=[];
   if(holdFetch){const gate=holdFetch;holdFetch=null;await gate.promise;}
   return {ok:true,json:async()=>({commands:batch})};
@@ -206,4 +207,247 @@ test('content uses document-bound actual DOM nodes; stale documents/nodes and pa
  assert.equal((await command('read_page',{})).elements[0].handle,handle);
  node.type='password';await assert.rejects(command('type',{handle,text:'secret'}),/cannot be edited/);
  node.isConnected=false;await assert.rejects(command('click',{handle}),/Stale/);
+});
+
+test('content lists contenteditable roots and hidden file inputs, handles rich paste and plain fallbacks', async () => {
+ let listener;
+ const events = [];
+ const makeNode = (props) => ({
+  isConnected:true, disabled:false, innerText:'', textContent:'',
+  getClientRects:()=>[{}],
+  getAttribute(k){return this.attrs?.[k] ?? null;},
+  focus(){this.focused=true;},
+  scrollIntoView(){},
+  dispatchEvent(ev){events.push({node:this,ev}); if(this.onEvent) this.onEvent(ev); return !ev.defaultPrevented;},
+  ...props
+ });
+ const rich = makeNode({
+  tagName:'DIV', isContentEditable:true, attrs:{role:'textbox','aria-label':'Post text','data-placeholder':'What is happening?'},
+  onEvent(ev){
+   if(ev.type==='paste'){
+    ev.preventDefault();
+    const t = ev.clipboardData.getData('text/plain');
+    this.pasted = t;
+    if (this.rejectPaste) { this.innerHTML = `<div class="rejected">${this.innerHTML || ''}</div>`; return; }
+    const next = lastRange?.collapsed ? (this.innerText || this.textContent || '') + t : t;
+    // Mirror block-rendering editors (Draft.js/Lexical/composer fixture) where
+    // divs concatenate in textContent while innerText preserves newlines.
+    this.innerText = next;
+    this.textContent = next.replace(/\n/g, '');
+    this.innerHTML = next.split('\n').map(line => `<div>${line}</div>`).join('');
+   }
+   if(ev.type==='beforeinput' && ev.inputType==='deleteContentBackward'){
+    ev.preventDefault();
+    if (!this.rejectClear) { this.textContent = ''; this.innerText = ''; this.innerHTML = ''; }
+   }
+  }
+ });
+ const richChild = makeNode({ tagName:'DIV', isContentEditable:true, parentElement:rich, attrs:{} });
+ const plain = makeNode({ tagName:'DIV', isContentEditable:true, attrs:{'data-placeholder':'Notes'} });
+ const readonlyEditable = makeNode({ tagName:'DIV', isContentEditable:true, attrs:{'aria-readonly':'true','aria-label':'Locked'} });
+ const hiddenFile = makeNode({
+  tagName:'INPUT', type:'file', accept:'video/mp4,image/png', multiple:true,
+  getClientRects:()=>[], attrs:{}
+ });
+ const singleFile = makeNode({
+  tagName:'INPUT', type:'file', accept:'.txt', multiple:false, attrs:{}
+ });
+  const secret = makeNode({ tagName:'INPUT', type:'password', isContentEditable:true, attrs:{'aria-label':'Password'} });
+  const textInput = makeNode({ tagName:'INPUT', type:'text', value:'Draft', attrs:{'aria-label':'Title'} });
+  const selectEl = makeNode({ tagName:'SELECT', options:[{text:'One',value:'1',disabled:false}], attrs:{'aria-label':'Pick'} });
+  const nodes = [rich, richChild, plain, readonlyEditable, hiddenFile, singleFile, secret, textInput, selectEl];
+
+  class MockDataTransfer {
+   #data = new Map();
+   items = { list:[], add(f){ this.list.push(f); } };
+   setData(k,v){ this.#data.set(k,v); }
+   getData(k){ return this.#data.get(k) || ''; }
+   get files(){ return this.items.list; }
+  }
+  class MockClipboardEvent extends Event {
+   constructor(type, init={}){ super(type, init); this.clipboardData = init.clipboardData || null; }
+  }
+  class MockInputEvent extends Event {
+   constructor(type, init={}){ super(type, init); this.inputType = init.inputType; this.data = init.data; }
+  }
+  let execInsertCalls = [], lastRange = null;
+  const doc = {
+   title:'Composer', body:{innerText:'Composer page'},
+   createRange: () => ({
+    collapsed: false,
+    selectNodeContents(node){ this.node = node; this.collapsed = false; },
+    collapse(toStart){ this.collapsed = true; this.toStart = toStart; }
+   }),
+   dispatchEvent(){},
+   querySelectorAll: selector => {
+    if (selector === '#media-upload') return [hiddenFile];
+    if (selector === '#single-upload') return [singleFile];
+    if (selector === '#secret') return [secret];
+    return nodes;
+   },
+   execCommand: (cmd, _, val) => {
+    if (cmd === 'insertText' && plain.focused) {
+     execInsertCalls.push({val, collapsed: lastRange?.collapsed});
+     plain.textContent = lastRange?.collapsed ? (plain.textContent || '') + val : val;
+     return true;
+    }
+    return false;
+   }
+  };
+  class MockHTMLInputElement { set value(v){ this._v = v; } get value(){ return this._v ?? ''; } }
+  Object.defineProperty(textInput, 'value', { get(){ return this._v ?? 'Draft'; }, set(v){ this._v = v; }, configurable:true });
+  const context = {
+   crypto:{randomUUID}, atob, Uint8Array, File, Event, HTMLInputElement: MockHTMLInputElement,
+   DataTransfer: MockDataTransfer, ClipboardEvent: MockClipboardEvent, InputEvent: MockInputEvent,
+   getSelection: () => ({ removeAllRanges(){}, addRange(r){ lastRange = r; } }),
+   setTimeout, clearTimeout,
+   browser:{runtime:{onMessage:{addListener:f=>listener=f}}},
+   document:doc, location:{href:'https://x.test/compose'},
+   getComputedStyle:()=>({visibility:'visible'})
+  };
+  vm.runInNewContext(content,context);
+  const id = await listener({kind:'identify'});
+  const command = (name,args,document=id) => listener({kind:'agent-command',document,command:{name,args}});
+
+  const page = await command('read_page',{});
+  assert.equal(page.elements.filter(e => e.contentEditable).length, 3);
+  const richEntry = page.elements.find(e => e.label === 'Post text');
+  const plainEntry = page.elements.find(e => e.label === 'Notes');
+  const readonlyEntry = page.elements.find(e => e.label === 'Locked');
+  const hiddenFileEntry = page.elements.find(e => e.type === 'file' && e.multiple);
+  const singleFileEntry = page.elements.find(e => e.type === 'file' && !e.multiple);
+  const secretEntry = page.elements.find(e => e.type === 'password');
+  const titleEntry = page.elements.find(e => e.label === 'Title');
+  const pickEntry = page.elements.find(e => e.label === 'Pick');
+  assert.ok(richEntry?.contentEditable);
+  assert.ok(plainEntry?.contentEditable);
+  assert.equal(hiddenFileEntry?.hidden, true);
+  assert.equal(hiddenFileEntry?.accept, 'video/mp4,image/png');
+
+  await command('type',{handle:richEntry.handle,text:'AB'});
+  assert.equal(rich.innerText, 'AB');
+  // Replacing "AB" with "A\nB" keeps textContent === "AB" in block-rendering editors,
+  // but innerText and innerHTML change so the edit must succeed.
+  await command('type',{handle:richEntry.handle,text:'A\nB'});
+  assert.equal(rich.innerText, 'A\nB');
+  assert.equal(rich.textContent, 'AB');
+  assert.equal(lastRange.collapsed, false);
+  assert.equal(execInsertCalls.length, 0);
+
+  await command('append_text',{handle:richEntry.handle,text:' #launch'});
+  assert.equal(lastRange.collapsed, true);
+  assert.equal(lastRange.toStart, false);
+  assert.equal(rich.innerText, 'A\nB #launch');
+
+  // Paste rejection by editor must fail even if markup changes (e.g. CSS class)
+  // or flattened textContent happens to match the requested text ("A\nB" -> "AB").
+  rich.rejectPaste = true;
+  await assert.rejects(command('type',{handle:richEntry.handle,text:'XYZ'}),/did not accept/);
+  rich.rejectPaste = false;
+  await command('type',{handle:richEntry.handle,text:'A\nB'});
+  rich.rejectPaste = true;
+  await assert.rejects(command('type',{handle:richEntry.handle,text:'AB'}),/did not accept/);
+  rich.rejectPaste = false;
+
+  // Managed clear via beforeinput clears state; ignored clear fails.
+  rich.rejectClear = true;
+  await assert.rejects(command('type',{handle:richEntry.handle,text:''}),/did not accept/);
+  rich.rejectClear = false;
+  await command('type',{handle:richEntry.handle,text:''});
+  assert.equal(rich.textContent, '');
+  await command('append_text',{handle:richEntry.handle,text:'Fresh draft'});
+  assert.equal(rich.textContent, 'Fresh draft');
+
+  await command('type',{handle:plainEntry.handle,text:'Plain note'});
+  assert.equal(plain.textContent, 'Plain note');
+  await command('append_text',{handle:plainEntry.handle,text:' + extra'});
+  assert.equal(plain.textContent, 'Plain note + extra');
+
+  await command('append_text',{handle:titleEntry.handle,text:' v2'});
+  assert.equal(textInput.value, 'Draft v2');
+  await assert.rejects(command('append_text',{handle:pickEntry.handle,text:'One'}),/not supported on <select>/);
+
+ await assert.rejects(command('type',{handle:readonlyEntry.handle,text:'nope'}),/cannot be edited/);
+ await assert.rejects(command('type',{handle:secretEntry.handle,text:'nope'}),/cannot be edited/);
+ await assert.rejects(command('type',{handle:singleFileEntry.handle,text:'/etc/passwd'}),/cannot be edited/);
+
+ assert.deepEqual(JSON.parse(JSON.stringify(await command('inspect_file_input',{handle:hiddenFileEntry.handle,fileCount:2}))),{ok:true,multiple:true,accept:'video/mp4,image/png'});
+ assert.equal((await command('inspect_file_input',{handle:singleFileEntry.handle,fileCount:2})).ok,false);
+ assert.equal((await command('inspect_file_input',{handle:secretEntry.handle,fileCount:1})).ok,false);
+
+ const payload = Buffer.from('0123456789abcdef'.repeat(40));
+ const part1 = payload.subarray(0, 300).toString('base64');
+ const part2 = payload.subarray(300).toString('base64');
+ await listener({kind:'agent-upload-begin',document:id,transferId:'t1',target:{handle:hiddenFileEntry.handle},files:[{name:'clip.mp4',mimeType:'video/mp4',size:payload.length,lastModified:1700000000000,totalChunks:2}]});
+ await listener({kind:'agent-upload-chunk',document:id,transferId:'t1',fileIndex:0,chunkIndex:0,data:part1});
+ await listener({kind:'agent-upload-chunk',document:id,transferId:'t1',fileIndex:0,chunkIndex:1,data:part2});
+ const commit = await listener({kind:'agent-upload-commit',document:id,transferId:'t1'});
+ assert.deepEqual(JSON.parse(JSON.stringify(commit)),{uploaded:true,files:[{name:'clip.mp4',size:payload.length,mimeType:'video/mp4'}]});
+ assert.equal(hiddenFile.files.length, 1);
+ assert.equal(hiddenFile.files[0].name, 'clip.mp4');
+ assert.equal(hiddenFile.files[0].type, 'video/mp4');
+ assert.deepEqual(Buffer.from(await hiddenFile.files[0].arrayBuffer()), payload);
+ const fileEvents = events.filter(x => x.node === hiddenFile).map(x => x.ev.type);
+ assert.deepEqual(fileEvents, ['input', 'change']);
+});
+
+test('background chunks large approved uploads from /upload to content script and aborts on Stop', async () => {
+ const large = Buffer.alloc(600 * 1024, 0x42);
+ let uploadFetches = 0;
+ const h = await harness({
+  fetchOverride: async (url, init) => {
+   if (url.endsWith('/upload')) {
+    uploadFetches++;
+    assert.equal(JSON.parse(init.body).uploadId, 'f'.repeat(64));
+    return { ok: true, arrayBuffer: async () => large.buffer.slice(large.byteOffset, large.byteOffset + large.byteLength) };
+   }
+   return null;
+  }
+ });
+ h.commands([{
+  id: 'up-1',
+  name: 'upload_file',
+  args: {
+   tabId: 7,
+   selector: '#media-upload',
+   files: [{ uploadId: 'f'.repeat(64), name: 'clip.mp4', mimeType: 'video/mp4', size: large.length, lastModified: 1700000000000 }]
+  }
+ }]);
+ await h.tick();
+ assert.equal(uploadFetches, 1);
+ const kinds = h.sent.filter(m => m.kind.startsWith('agent-upload-')).map(m => m.kind);
+ assert.deepEqual(kinds, ['agent-upload-begin', 'agent-upload-chunk', 'agent-upload-chunk', 'agent-upload-commit']);
+ const chunks = h.sent.filter(m => m.kind === 'agent-upload-chunk').map(m => Buffer.from(m.data, 'base64'));
+ assert.deepEqual(Buffer.concat(chunks), large);
+
+ // Pressing Stop during body consumption (arrayBuffer) aborts the upload signal and sends agent-upload-abort.
+ const gate = deferred();
+ let uploadSignal = null;
+ const h2 = await harness({
+  fetchOverride: async (url, init) => {
+   if (url.endsWith('/upload')) {
+    uploadSignal = init.signal;
+    return { ok: true, arrayBuffer: async () => { await gate.promise; return large.buffer.slice(large.byteOffset, large.byteOffset + large.byteLength); } };
+   }
+   return null;
+  }
+ });
+ h2.commands([{
+  id: 'up-2',
+  name: 'upload_file',
+  args: {
+   tabId: 7,
+   selector: '#media-upload',
+   files: [{ uploadId: 'e'.repeat(64), name: 'clip.mp4', mimeType: 'video/mp4', size: large.length, lastModified: 1700000000000 }]
+  }
+ }]);
+ const running = h2.tick();
+ await flush();
+ await h2.send({ kind: 'stop' });
+ assert.equal(uploadSignal?.aborted, true, 'Stop aborts the in-flight upload body read');
+ gate.resolve();
+ await running;
+ await flush();
+ assert.ok(h2.sent.some(m => m.kind === 'agent-upload-abort'));
+ assert.equal(h2.sent.filter(m => m.kind === 'agent-upload-commit').length, 0);
 });

@@ -1,0 +1,94 @@
+<!doctype html><meta charset="utf-8"><title>Safari Agent composer fixture</title>
+<style>
+  body{font:14px system-ui;max-width:680px;margin:24px auto;padding:0 16px}
+  .editor{border:1px solid #888;min-height:64px;padding:8px;margin:8px 0;white-space:pre-wrap}
+  .hidden-file{display:none}
+  .meta{color:#444;font-size:13px}
+</style>
+<h1>Synthetic composer &amp; upload fixture</h1>
+
+<!-- Simulates a Draft.js / Lexical / Quill rich-text composer that manages state via paste/beforeinput -->
+<label id="rich-label">Rich post composer</label>
+<div id="rich-composer" class="editor" role="textbox" contenteditable="true" aria-labelledby="rich-label" data-placeholder="What is happening?"></div>
+<p class="meta" id="rich-state">Rich state: empty (paste=0)</p>
+
+<!-- Plain HTML contenteditable without a custom paste listener -->
+<label id="plain-label">Plain editable notes</label>
+<div id="plain-composer" class="editor" contenteditable="true" aria-labelledby="plain-label"></div>
+<p class="meta" id="plain-state">Plain state: empty</p>
+
+<!-- Hidden multi-file input (standard pattern on X and LinkedIn) -->
+<p>
+  <button id="media-button" type="button">Attach media</button>
+  <input id="media-upload" class="hidden-file" type="file" accept="image/png,image/jpeg,video/mp4" multiple>
+</p>
+<p class="meta" id="media-state">Media files: none</p>
+
+<!-- Visible single-file input -->
+<p><label>Single attachment <input id="single-upload" type="file" accept=".txt"></label></p>
+<p class="meta" id="single-state">Single file: none</p>
+
+<!-- Blocked fields that must never be editable by type or upload_file -->
+<p><label>Secret <input id="secret" type="password"></label></p>
+<input id="csrf" type="hidden" value="fixture-token">
+
+<script>
+  const rich = document.getElementById('rich-composer');
+  const richState = document.getElementById('rich-state');
+  let pasteCount = 0;
+  let editorBlocks = [];
+
+  function renderRich() {
+    rich.innerHTML = '';
+    for (const line of editorBlocks) {
+      const div = document.createElement('div');
+      div.textContent = line;
+      rich.append(div);
+    }
+    richState.textContent = `Rich state: ${editorBlocks.length} block(s) [${editorBlocks.join(' | ')}] (paste=${pasteCount})`;
+  }
+
+  rich.addEventListener('beforeinput', event => {
+    if (event.inputType === 'deleteContentBackward' || event.inputType === 'deleteContentForward') {
+      event.preventDefault();
+      editorBlocks = [];
+      renderRich();
+    }
+  });
+
+  rich.addEventListener('paste', event => {
+    event.preventDefault();
+    pasteCount++;
+    const text = event.clipboardData?.getData('text/plain') || '';
+    const sel = window.getSelection();
+    if (sel?.isCollapsed && editorBlocks.length) {
+      const parts = text.split('\n');
+      editorBlocks[editorBlocks.length - 1] += parts[0];
+      if (parts.length > 1) editorBlocks.push(...parts.slice(1));
+    } else {
+      editorBlocks = text.split('\n');
+    }
+    renderRich();
+  });
+
+  const plain = document.getElementById('plain-composer');
+  const plainState = document.getElementById('plain-state');
+  plain.addEventListener('input', () => {
+    plainState.textContent = `Plain state: ${JSON.stringify(plain.textContent || '')}`;
+  });
+
+  const mediaInput = document.getElementById('media-upload');
+  const mediaState = document.getElementById('media-state');
+  document.getElementById('media-button').addEventListener('click', () => mediaInput.click());
+  mediaInput.addEventListener('change', () => {
+    const summary = [...mediaInput.files].map(f => `${f.name} (${f.size}B, ${f.type || 'unknown'})`).join(', ');
+    mediaState.textContent = `Media files: ${summary || 'none'}`;
+  });
+
+  const singleInput = document.getElementById('single-upload');
+  const singleState = document.getElementById('single-state');
+  singleInput.addEventListener('change', () => {
+    const summary = [...singleInput.files].map(f => `${f.name} (${f.size}B, ${f.type || 'unknown'})`).join(', ');
+    singleState.textContent = `Single file: ${summary || 'none'}`;
+  });
+</script>

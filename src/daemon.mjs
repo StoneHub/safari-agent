@@ -3,11 +3,13 @@ import { execFile } from 'node:child_process';
 import { Broker } from './broker.mjs';
 import { createTransport } from './transport.mjs';
 import { publishConnection, removeConnection } from './connection.mjs';
+import { UploadStore, createUploadHandler, createUploadServer } from './uploads.mjs';
 
 const token = randomBytes(32).toString('hex');
-const broker = new Broker();
+const uploadStore = new UploadStore();
+const broker = new Broker({ onStop: () => uploadStore.revokeAll() });
 const clients = new Map();
-let lastClient = Date.now(), closing = false, lastWake = 0;
+let lastClient = Date.now(), closing = false, lastWake = 0, activeApprovals = 0;
 const wake = () => {
   if (process.env.SAFARI_AGENT_CONNECTION_DIR) return; // Isolated tests never wake the real browser.
   if (Date.now() - lastWake < 400) return;
@@ -16,6 +18,14 @@ const wake = () => {
 };
 const server = createTransport(broker, token, {
   wake,
+  upload: createUploadHandler({
+    broker,
+    uploadStore,
+    wake,
+    onApprovalStart: () => { activeApprovals++; },
+    onApprovalEnd: () => { activeApprovals = Math.max(0, activeApprovals - 1); lastClient = Date.now(); }
+  }),
+  serveUpload: createUploadServer(uploadStore, broker),
   status: () => {
     const extensionConnected=Date.now()-broker.lastSync<5000;
     return {version:1,pid:process.pid,extensionConnected,availableTabs:extensionConnected?broker.tabs.length:0,stopped:extensionConnected&&broker.stopped,diagnostics:extensionConnected?broker.diagnostics:null};
@@ -31,12 +41,13 @@ async function close() {
   if (closing) return;
   closing = true;
   clearInterval(idle);
+  uploadStore.revokeAll();
   broker.close(); server.closeAllConnections(); server.close();
   await removeConnection(token);
 }
 const idle = setInterval(() => {
   for (const [id,time] of clients) if (Date.now()-time > 45000) clients.delete(id);
-  if (!clients.size && !broker.pending.size && Date.now()-lastClient > 45000) close();
+  if (!clients.size && !broker.pending.size && !activeApprovals && Date.now()-lastClient > 45000) close();
 },5000);
 for (const signal of ['SIGTERM','SIGINT']) process.on(signal,close);
 server.on('error', () => { clearInterval(idle); process.exitCode = 1; });
