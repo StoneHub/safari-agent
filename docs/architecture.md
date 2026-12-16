@@ -30,7 +30,7 @@ Safari native messaging is scoped to the containing extension. Background/extens
 
 ## Client compatibility
 
-`list_tabs` returns a JSON array of tab metadata in MCP text content. `read_page` takes the exact returned integer `tabId`. `click`, `type` and `navigate` retain their existing argument contracts. Availability policy changes from an explicit per-tab grant to automatic ordinary-tab discovery; stale document handles still fail.
+`list_tabs` returns a JSON array of tab metadata in the first MCP text item. Pass the returned integer `id` as `tabId` to `read_page`. The stdio server validates [optional filters](../README.md#find-a-tab) before acquiring a lease and applies them locally so older daemons also work. An empty filtered result has its own explanation. Only an empty discovery snapshot triggers a status check. Stale document handles still fail.
 
 The Apple FM client owns one stdio facade per explicit request, exposes only `list_tabs` and `read_page`, and closes that process afterward. The facade releases its shared-daemon lease; it does not stop another client's bridge. The current design expires inactive client leases and lets an unused daemon exit after approximately 45 seconds without client leases or pending commands (with a periodic cleanup check). Its bounded waiting loop can wait for automatic discovery without copying a credential. Model answers do not prove that a tool ran. Its `--check-model` permits only `list_tabs`, which can now return permitted ordinary-tab metadata; it must not be described as an inherently empty-tab check.
 
