@@ -77,7 +77,6 @@ Screenshots, scrolling tools, iframe/shadow-DOM coverage, trusted native input, 
 | [Apple FM Swift](https://github.com/StoneHub/apple-fm-swift) | Native model APIs and caller-owned tools |
 | [Apple FM Terminal](https://github.com/StoneHub/apple-fm-terminal) | Request-only shell assistance and explicit Safari questions |
 | [Apple FM VS Code](https://github.com/StoneHub/apple-fm-vscode) | Local model support in the editor |
-| [Android OTP for Safari](https://github.com/StoneHub/android-otp-for-safari) | On-device code extraction from Google Messages previews |
 | Safari Agent | Safari tab tools shared by model clients |
 
 Each project remains independently usable. See each repo’s Releases and current installation status; a public source repository does not imply a notarized binary.
