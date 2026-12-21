@@ -67,7 +67,22 @@ function mcp(environment) {
   finally {clearTimeout(timeout);}
  }};
 }
-test('two MCP clients share one isolated daemon and clean up only the owned process',()=>fixture(async()=>{
+test('invalid list_tabs filters fail before opening a bridge or echoing the query',()=>fixture(async()=>{
+ const client=mcp({...process.env,SAFARI_AGENT_PORT:'0'});
+ try {
+  for(const args of [null,[],{unknown:true},{limit:0},{limit:501},{limit:2.5},{tabId:'7'},
+   {query:' '},{query:'x'.repeat(201)},{query:42},{origin:'file:///fixture'},
+   {origin:'https://private-marker@one.test'},{origin:'https://one.test/path'},
+   {origin:'https://one.test?private-marker'},{origin:'https://one.test#fragment'}]){
+   const {result}=await client.request('tools/call',{name:'list_tabs',arguments:args});
+   assert.equal(result.isError,true);
+   assert.doesNotMatch(result.content[0].text,/private-marker/);
+  }
+  await assert.rejects(readConnection(),{code:'ENOENT'});
+ } finally {client.child.stdin.end();client.child.kill();}
+}));
+
+test('two MCP clients share one isolated daemon and filter only current synthetic tabs',()=>fixture(async()=>{
  const environment={...process.env,SAFARI_AGENT_PORT:'0'};
  const first=mcp(environment), second=mcp(environment);
  let ownedDaemon;
@@ -91,6 +106,41 @@ test('two MCP clients share one isolated daemon and clean up only the owned proc
   assert.equal(secondResult.result.isError,undefined);
   assert.equal((await readConnection()).pid,ownedDaemon.pid,'second MCP client reused the established daemon');
   assert.equal((await connectionRequest(ownedDaemon,'/status')).pid,ownedDaemon.pid);
+
+  // Same title across origins and two tabs at one origin. Only synthetic
+  // metadata reaches this daemon, even if Safari is running.
+  const tabs=[
+   {id:7,url:'https://one.test:8443/report',title:'Quarterly report'},
+   {id:8,url:'https://two.test/',title:'Quarterly report'},
+   {id:9,url:'https://one.test:8443/report?onlyInURL',title:'Dashboard'}
+  ];
+  const sync=async(sequence,entries)=>connectionRequest(ownedDaemon,'/sync',{
+   tabs:entries.map(tab=>({...tab,grantId:randomUUID()})),results:[],connectionId:session,sequence
+  });
+  await sync(2,tabs);
+  const list=async args=>{
+   const {result}=await first.request('tools/call',{name:'list_tabs',arguments:args});
+   assert.equal(result.isError,undefined);
+   return [JSON.parse(result.content[0].text),result.content[1]?.text];
+  };
+  assert.deepEqual(await list({}),[tabs,undefined]);
+  assert.deepEqual(await list({query:'REPORT',origin:'https://ONE.test:8443/'}),[[tabs[0]],undefined]);
+  assert.deepEqual(await list({tabId:8}),[[tabs[1]],undefined]);
+  assert.deepEqual(await list({origin:'https://two.test:443'}),[[tabs[1]],undefined]);
+  assert.deepEqual((await list({query:'onlyInURL'}))[0],[]);
+  assert.deepEqual((await list({tabId:8,origin:'https://one.test:8443'}))[0],[]);
+  assert.deepEqual((await list({query:'.*'}))[0],[]);
+  const [limited,note]=await list({query:'one.test',limit:1});
+  assert.deepEqual(limited,[tabs[0]]);
+  assert.match(note,/1 more/);
+  const [miss,reason]=await list({origin:'https://one.test'});
+  assert.deepEqual(miss,[]);
+  assert.match(reason,/No matching/);
+  await sync(3,[tabs[2],tabs[0]]);
+  assert.deepEqual((await list({tabId:7}))[0],[tabs[0]]);
+  assert.deepEqual((await list({tabId:8}))[0],[]);
+  await sync(4,[]);
+  assert.match((await list({query:'report'}))[1],/discovery/);
  } finally {
   // Close only subprocesses spawned here, and the daemon proved by this fixture's descriptor.
   for(const client of [first,second]){

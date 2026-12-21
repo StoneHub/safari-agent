@@ -14,6 +14,17 @@ An agent connects to the local Node.js MCP entry point over stdio; its facade le
 
 Tools: `list_tabs`, `read_page`, `click`, `type`, `upload_file`, and `navigate`. Page reads return text and opaque handles for visible controls, including ARIA tabs, comboboxes, options, menu items (such as Angular Material `mat-tab` and `mat-select`), `contenteditable` rich-text editors, and connected `<input type="file">` controls (including visually hidden file inputs styled behind media buttons), with their selected/expanded/checked state. When more than 150 controls are visible, widget roles are kept ahead of plain links. Actions should target those handles; `click` also accepts a CSS selector or exact visible text when it must match exactly one visible element, which reaches controls whose click handlers leave no trace in the DOM. Clicks send the pointer and mouse sequence a real click produces to the element on top, so component triggers that ignore a bare `click()` respond. `type` replaces a text field or `contenteditable` rich-text editor (via `paste`/`insertText` events for Draft.js, Lexical, and Quill composers; pass `append: true` to append instead of replacing), or picks a native `<select>` option by label. `upload_file` attaches local file(s) to an `<input type="file">` only after the user explicitly approves a native macOS dialog in `Safari Agent.app` showing the target site, canonical resolved file path(s), size, and MIME type; files are capped at 50 MiB each (100 MiB total), protected credential directories are blocked, and zero bytes are read before approval. Navigation invalidates old document identities and element handles; the new document is granted as soon as it has parsed, and a call made meanwhile waits up to 12 seconds instead of failing with "Tab is unavailable". Password and hidden fields remain blocked, and `type` still rejects file inputs. Page text is untrusted content, never authorization.
 
+## Find a tab
+
+Call `list_tabs` with `{}` for the full eligible list, or narrow the reply before passing it to a model. For example, `{"origin":"https://example.test","query":"report","limit":5}` returns up to five matches in discovery order. The first MCP text item is always the JSON array on success. A second item explains an empty result or reports omitted matches.
+
+- `origin` matches the exact HTTP(S) origin, including any non-default port. Leave out paths, queries and fragments.
+- `query` searches the title and hostname for a literal, case-insensitive substring (up to 200 characters).
+- `tabId` checks a previously returned integer `id`. Pass that same `id` as `tabId` to `read_page`. Tab order can change. Re-list after closing tabs or restarting Safari, and read again after navigation for fresh handles.
+- `limit` accepts 1–500. All filters apply together before the limit.
+
+These filters run in the stdio server on the existing discovery snapshot. They reduce what the caller receives. They do not change Safari permissions, restrict later actions to an origin, or reduce browser discovery work. Treat titles and URLs as untrusted data.
+
 ## Develop
 
 Requires Node.js 22+; Apple packaging requires Xcode and macOS. No npm dependencies are needed for the bridge.

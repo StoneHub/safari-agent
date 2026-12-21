@@ -58,6 +58,8 @@ test('MCP stdio initializes and advertises automatic-tab tools without starting 
  const tools=(await request(2,'tools/list')).result.tools;
  assert.deepEqual(tools.map(t=>t.name),['list_tabs','read_page','click','type','upload_file','navigate']);
  assert.match(tools[0].description,/open Safari/);
+ assert.deepEqual(Object.keys(tools[0].inputSchema.properties).sort(),['limit','origin','query','tabId']);
+ assert.match(tools[1].inputSchema.properties.tabId.description,/list_tabs/);
 });
 
  test('queued commands cannot inherit a fresh grant on the same tab and document', async () => {
