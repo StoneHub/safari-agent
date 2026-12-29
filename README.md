@@ -6,7 +6,7 @@
 
 Let local agents work in ordinary open Safari tabs, using the sessions already in those tabs. The intended workflow is automatic connection and tab discovery after Safari website permission is enabled: no token copying, per-tab Allow button or popup that must stay open. An early MIT development preview for Codex, Claude Code, and Apple Foundation Models.
 
-**Current status:** signed preview **0.2.6** is installed with **37 matching bundle files** and a valid strict signature. Thirty Node tests pass. See the 0.2.6 entry in the dogfood record for the empty-tab-list fix. With the popup closed, a real Safari test automatically discovered, read, typed into and clicked the fictional form, then reconnected after navigation and rejected an old handle. Apple's on-device model also invoked `list_tabs` and `read_page` through a fixture-only wrapper. Long idle/sleep and Safari relaunch remain separate checks. Public installer distribution is separate. See [the dogfood record](docs/dogfood.md).
+**Current status:** development preview. It has listed, read, typed into and clicked a test form in real Safari with the popup closed. File upload, long idle or sleep, and Safari relaunch still need their own real-Safari checks. There is no public installer. [The dogfood record](docs/dogfood.md) lists what was checked in each version.
 
 ## How it fits together
 
@@ -77,7 +77,7 @@ Apple Foundation Models integration lives in [clients/apple-fm](clients/apple-fm
 
 Eligible ordinary tabs may expose their URLs and titles to connected clients automatically. Page bodies are retrieved through page-reading tools. Private windows are excluded; Safari site permission, Stop and extension disablement remain access boundaries. Page content stays in memory in this implementation and is returned to the connected agent; the agent/model's own processing and retention rules still apply. Codex or Claude may process it remotely; using the Apple FM client keeps inference on-device. Existing website traffic remains unchanged. Local connection credentials, URLs/titles and page content are sensitive.
 
-Screenshots, scrolling tools, iframe/shadow-DOM coverage, trusted native input, file pickers, downloads/uploads, network interception, a guarantee of continuous background execution, and multi-agent ownership are outside the current verified capability. DOM clicks can cause external side effects; automatic technical access does not approve a purchase, message or account change. A timed-out action may already have happened: inspect before retrying.
+Screenshots, scrolling tools, iframe/shadow-DOM coverage, trusted native input, file pickers, downloads, network interception, a guarantee of continuous background execution, and multi-agent ownership are outside the current verified capability. DOM clicks can cause external side effects; automatic technical access does not approve a purchase, message or account change. A timed-out action may already have happened: inspect before retrying.
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT License](LICENSE) · [Issues](https://github.com/StoneHub/safari-agent/issues)
 
