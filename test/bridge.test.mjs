@@ -415,3 +415,172 @@ test('upload_file gates on user approval, rechecks document grant, and serves si
  assert.equal(afterStopFetch.status, 404);
  assert.match((await stopCall).error, /revoked|stopped|unavailable/i);
 });
+
+test('long-poll /poll wakes immediately on commands, skips native wake while connected, supports unchanged /sync and on-demand refresh', async t => {
+ const broker = new Broker();
+ let wakeCount = 0;
+ const server = createTransport(broker, token, { wake: () => { wakeCount++; } });
+ server.listen(0, '127.0.0.1');
+ await once(server, 'listening');
+ t.after(() => { broker.close(); server.closeAllConnections(); server.close(); });
+ const base = `http://127.0.0.1:${server.address().port}`;
+ const session = '00000000-0000-4000-8000-000000000077';
+ const extHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, Origin: 'safari-web-extension://fixture' };
+ const postSync = (payload) => fetch(`${base}/sync`, { method: 'POST', headers: extHeaders, body: JSON.stringify({ connectionId: session, dequeue: false, ...payload }) }).then(r => r.json());
+ const postPoll = (waitMs = 5000, signal) => fetch(`${base}/poll`, { method: 'POST', headers: extHeaders, body: JSON.stringify({ connectionId: session, waitMs }), signal });
+ const postCall = (name, args) => fetch(`${base}/call`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ name, args }) }).then(r => r.json());
+
+ // Website origin is rejected on /poll.
+ const badOrigin = await fetch(`${base}/poll`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, Origin: 'https://evil.example' }, body: JSON.stringify({ connectionId: session, waitMs: 500 }) });
+ assert.equal(badOrigin.status, 403);
+
+ // Initial full sync establishes tabs.
+ const waitUntil = async (predicate, label, timeoutMs = 1500) => {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+   if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+   await new Promise(r => setTimeout(r, 5));
+  }
+ };
+ const sync1 = await postSync({ sequence: 1, tabs: [fixture], results: [] });
+ assert.deepEqual(sync1, { ok: true });
+
+ // Open long-poll; verify command wakes it immediately without invoking wake().
+ const poll1Promise = postPoll(10000).then(r => r.json());
+ await waitUntil(() => broker.hasActivePoll(), 'initial active poll');
+ assert.equal(broker.isConnected(), true);
+ const started = Date.now();
+ const callPromise = postCall('read_page', { tabId: 1 });
+ const poll1 = await poll1Promise;
+ assert.ok(Date.now() - started < 1000, 'command woke long-poll immediately');
+ assert.equal(poll1.commands.length, 1);
+ assert.equal(poll1.commands[0].name, 'read_page');
+ assert.equal(wakeCount, 0, 'active long-poll avoids spawning native wake');
+
+ // Deliver result via unchanged:true without re-sending tabs array.
+ await postSync({ sequence: 2, unchanged: true, results: [{ id: poll1.commands[0].id, result: { text: 'Fast reply' } }] });
+ assert.deepEqual(await callPromise, { text: 'Fast reply' });
+ assert.equal(broker.tabs.length, 1, 'unchanged sync preserved broker tabs');
+
+ // Stale discovery triggers on-demand refresh over active /poll on list_tabs.
+ broker.lastDiscoverySync = Date.now() - 6000;
+ const poll2Promise = postPoll(10000).then(r => r.json());
+ await waitUntil(() => broker.hasActivePoll(), 'refresh active poll');
+ const listPromise = postCall('list_tabs', {});
+ const poll2 = await poll2Promise;
+ assert.equal(poll2.refresh, true);
+ await postSync({ sequence: 3, tabs: [{ ...fixture, title: 'Refreshed' }], results: [] });
+ assert.deepEqual(await listPromise, [{ id: 1, url: 'https://example.test', title: 'Refreshed' }]);
+ assert.equal(wakeCount, 0);
+
+ // Aborting /poll cleans up the waiter so broker.hasActivePoll() drops immediately.
+ const abortCtrl = new AbortController();
+ const abortedPoll = postPoll(10000, abortCtrl.signal).catch(() => {});
+ await waitUntil(() => broker.hasActivePoll(), 'abortable active poll');
+ abortCtrl.abort();
+ await abortedPoll;
+ await waitUntil(() => !broker.hasActivePoll(), 'aborted poll cleanup');
+ assert.equal(broker.hasActivePoll(), false);
+
+ // Closing broker wakes an open /poll with {closing: true}.
+ const poll3Promise = postPoll(10000).then(r => r.json());
+ await waitUntil(() => broker.hasActivePoll(), 'closing active poll');
+ broker.close();
+ const poll3 = await poll3Promise;
+ assert.equal(poll3.closing, true);
+});
+
+test('commands and uploads submitted while Stopped fail immediately even after >5s and never run on Resume', async t => {
+ const uploadStore = new UploadStore();
+ const broker = new Broker({ onStop: () => uploadStore.revokeAll() });
+ let wakeCount = 0;
+ const server = createTransport(broker, token, {
+  wake: () => { wakeCount++; },
+  upload: createUploadHandler({ broker, uploadStore, wake: () => { wakeCount++; }, confirmUpload: async () => true }),
+  serveUpload: createUploadServer(uploadStore, broker)
+ });
+ server.listen(0, '127.0.0.1');
+ await once(server, 'listening');
+ t.after(() => { uploadStore.revokeAll(); broker.close(); server.closeAllConnections(); server.close(); });
+ const base = `http://127.0.0.1:${server.address().port}`;
+ const session = '00000000-0000-4000-8000-000000000090';
+ const extHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, Origin: 'safari-web-extension://fixture' };
+ const postSync = (payload) => fetch(`${base}/sync`, { method: 'POST', headers: extHeaders, body: JSON.stringify({ connectionId: session, dequeue: false, ...payload }) }).then(r => r.json());
+ const postCall = (name, args) => fetch(`${base}/call`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ name, args }) }).then(r => r.json());
+
+ await postSync({ sequence: 1, tabs: [fixture], results: [] });
+ await postSync({ sequence: 2, tabs: [], results: [], stopped: true });
+ // Simulate >5s elapsed since Stop (no polling while Stopped).
+ broker.lastSync = Date.now() - 6000;
+ const clickRes = await postCall('click', { tabId: 1, handle: 'h1' });
+ assert.match(clickRes.error, /unavailable/);
+ const listRes = await postCall('list_tabs', {});
+ assert.deepEqual(listRes, []);
+ const uploadRes = await postCall('upload_file', { tabId: 1, selector: '#f', paths: ['/tmp/nonexistent'] });
+ assert.match(uploadRes.error, /unavailable/);
+ assert.equal(wakeCount, 0, 'stopped broker never wakes or waits for Resume');
+ // Resuming must not find any queued command from while Stopped.
+ await postSync({ sequence: 3, tabs: [{ ...fixture, grantId: 'resumed-grant' }], results: [], stopped: false });
+ assert.equal(broker.queue.length, 0);
+});
+
+test('a tab navigating after more than 60s of quiet long-poll still gets waitForTab', async () => {
+ const broker = new Broker({ tabWait: 2000, recentTab: 60000 });
+ const session = '00000000-0000-4000-8000-000000000088';
+ broker.sync([fixture], [], { connectionId: session, sequence: 1, dequeue: false });
+ // Simulate >60s quiet period with active long-poll (seen timestamp is stale, but tab stayed in broker.tabs).
+ broker.seen.set(1, Date.now() - 70000);
+ const ac = new AbortController();
+ const poll = broker.waitForPoll(session, 5000, ac.signal);
+ // Tab begins loading and disappears from tabs; sync must refresh seen from previous tabs before pruning.
+ broker.sync([], [], { connectionId: session, sequence: 2, dequeue: false });
+ const pending = broker.call('read_page', { tabId: 1 });
+ setTimeout(() => broker.sync([{ ...fixture, grantId: 'grant-2' }], [], { connectionId: session, sequence: 3, dequeue: false }), 25);
+ const pollReply = await poll;
+ assert.equal(pollReply.commands.length, 1);
+ assert.equal(pollReply.commands[0].grantId, 'grant-2');
+ broker.sync(undefined, [{ id: pollReply.commands[0].id, result: { text: 'After quiet nav' } }], { connectionId: session, sequence: 4, unchanged: true, dequeue: false });
+ assert.deepEqual(await pending, { text: 'After quiet nav' });
+ broker.close();
+});
+
+test('a slow command exceeding 5s does not wipe broker tabs before unchanged result sync restores liveness', async () => {
+ const broker = new Broker();
+ const session = '00000000-0000-4000-8000-000000000089';
+ broker.sync([fixture], [], { connectionId: session, sequence: 1, dequeue: false });
+ const ac = new AbortController();
+ const poll = broker.waitForPoll(session, 5000, ac.signal);
+ const pending = broker.call('read_page', { tabId: 1 });
+ const pollReply = await poll;
+ // Simulate >5s elapsed while command executes (no open /poll).
+ broker.lastSync = Date.now() - 6000;
+ // Concurrent list_tabs / getTab see disconnected empty view without destroying broker.tabs.
+ assert.deepEqual(await broker.call('list_tabs'), []);
+ assert.equal(broker.getTab(1), null);
+ // Command finishes and delivers result via unchanged:true; tabs remain intact once liveness resumes.
+ broker.sync(undefined, [{ id: pollReply.commands[0].id, result: { text: 'Slow OK' } }], { connectionId: session, sequence: 2, unchanged: true, dequeue: false });
+ assert.deepEqual(await pending, { text: 'Slow OK' });
+ assert.deepEqual(await broker.call('list_tabs'), [{ id: 1, url: 'https://example.test', title: undefined }]);
+ assert.equal(broker.getTab(1)?.id, 1);
+ broker.close();
+});
+
+test('an already-aborted poll never dequeues pending commands or refreshes liveness', async () => {
+ const broker = new Broker();
+ const session = '00000000-0000-4000-8000-000000000091';
+ broker.sync([fixture], [], { connectionId: session, sequence: 1, dequeue: false });
+ const pending = broker.call('read_page', { tabId: 1 });
+ const staleSync = Date.now() - 2000;
+ broker.lastSync = staleSync;
+ const aborted = new AbortController();
+ aborted.abort();
+ const deadReply = await broker.waitForPoll(session, 5000, aborted.signal);
+ assert.deepEqual(deadReply.commands, []);
+ assert.equal(broker.queue.length, 1, 'aborted poll leaves queued command intact');
+ assert.equal(broker.lastSync, staleSync, 'aborted poll does not refresh liveness');
+ const liveReply = await broker.waitForPoll(session, 5000);
+ assert.equal(liveReply.commands.length, 1);
+ broker.sync(undefined, [{ id: liveReply.commands[0].id, result: { text: 'Delivered' } }], { connectionId: session, sequence: 2, unchanged: true, dequeue: false });
+ assert.deepEqual(await pending, { text: 'Delivered' });
+ broker.close();
+});

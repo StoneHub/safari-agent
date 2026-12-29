@@ -21,31 +21,123 @@ export function explainEmpty({extensionConnected, stopped, diagnostics}) {
   return `No tabs available. Safari reported ${d.open} open tab${d.open === 1 ? '' : 's'}${parts.length ? ': ' + parts.join('; ') : ''}.`;
 }
 export class Broker {
-  tabs = []; lastSync = 0; diagnostics = null; stopped = false; pending = new Map(); queue = []; waiters = new Set();
-  connectionId = null; sequence = -1; retiredConnections = new Set(); seen = new Map();
+  tabs = []; lastSync = 0; lastDiscoverySync = 0; diagnostics = null; stopped = false; pending = new Map(); queue = []; waiters = new Set(); freshWaiters = new Set(); pollWaiters = new Set();
+  connectionId = null; sequence = -1; retiredConnections = new Set(); seen = new Map(); refreshRequested = false; closed = false;
   // A tab leaves the list while its next document loads after navigation.
   // Calls for a recently listed tab wait this long for it to return.
   constructor({tabWait = 12000, recentTab = 60000, onStop} = {}) { this.tabWait = tabWait; this.recentTab = recentTab; this.onStop = onStop; }
+  hasActivePoll() {
+    for (const waiter of this.pollWaiters) {
+      if (waiter.isAlive() && (!this.connectionId || waiter.connectionId === this.connectionId)) return true;
+    }
+    return false;
+  }
+  isConnected() {
+    return !this.closed && (this.hasActivePoll() || Date.now() - this.lastSync < 5000);
+  }
+  needsRefresh(maxAgeMs = 5000) {
+    return Date.now() - this.lastDiscoverySync >= maxAgeMs;
+  }
+  requestRefresh() {
+    if (this.closed || this.stopped) return;
+    this.refreshRequested = true;
+    this.flushPollWaiters();
+  }
+  flushPollWaiters() {
+    this.queue = this.queue.filter(c => this.pending.has(c.id));
+    if (!this.queue.length && !this.refreshRequested) return false;
+    for (const waiter of [...this.pollWaiters]) {
+      if (!waiter.isAlive()) {
+        waiter.finish({commands:[],refresh:false,closing:false});
+        continue;
+      }
+      if (this.connectionId && waiter.connectionId !== this.connectionId) {
+        waiter.finish({commands:[],refresh:false,closing:true});
+        continue;
+      }
+      if (this.stopped) {
+        waiter.finish({commands:[],refresh:false,closing:false});
+        continue;
+      }
+      const commands = this.queue; this.queue = [];
+      const refresh = this.refreshRequested; this.refreshRequested = false;
+      waiter.finish({commands,refresh,closing:false});
+      return true;
+    }
+    return false;
+  }
+  waitForPoll(connectionId, waitMs = 25000, signal, isAlive = () => true) {
+    if (this.closed) return Promise.resolve({commands:[],refresh:false,closing:true});
+    if (typeof connectionId !== 'string' || this.retiredConnections.has(connectionId)) return Promise.resolve({commands:[],refresh:false,closing:true});
+    if (this.connectionId && connectionId !== this.connectionId) return Promise.resolve({commands:[],refresh:false,closing:true});
+    if (this.stopped) return Promise.resolve({commands:[],refresh:false,closing:false});
+    if (signal?.aborted || !isAlive()) return Promise.resolve({commands:[],refresh:false,closing:false});
+    this.lastSync = Date.now();
+    this.queue = this.queue.filter(c => this.pending.has(c.id));
+    if (this.queue.length || this.refreshRequested) {
+      const commands = this.queue; this.queue = [];
+      const refresh = this.refreshRequested; this.refreshRequested = false;
+      return Promise.resolve({commands,refresh,closing:false});
+    }
+    const boundedWait = Math.min(Math.max(Number(waitMs) || 25000, 100), 25000);
+    return new Promise(resolve => {
+      let settled = false;
+      const onAbort = () => waiter.finish({commands:[],refresh:false,closing:false});
+      const finish = payload => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        this.pollWaiters.delete(waiter);
+        resolve(payload);
+      };
+      const timer = setTimeout(() => {
+        if (isAlive() && !signal?.aborted && !this.closed) this.lastSync = Date.now();
+        finish({commands:[],refresh:false,closing:false});
+      }, boundedWait);
+      const waiter = {connectionId, isAlive: () => !settled && !signal?.aborted && isAlive(), finish};
+      signal?.addEventListener('abort', onAbort, {once:true});
+      this.pollWaiters.add(waiter);
+    });
+  }
   sync(tabs, results = [], metadata) {
+    let unchanged = false;
     if (metadata) {
       const {connectionId,sequence,stopped,diagnostics}=metadata;
       if (this.retiredConnections.has(connectionId)) return [];
       if (connectionId !== this.connectionId) {
-        if (this.connectionId) this.retiredConnections.add(this.connectionId);
-        this.connectionId=connectionId;this.sequence=-1;
+        if (this.connectionId) {
+          this.retiredConnections.add(this.connectionId);
+          for (const waiter of [...this.pollWaiters]) {
+            if (waiter.connectionId !== connectionId) waiter.finish({commands:[],refresh:false,closing:true});
+          }
+        }
+        this.connectionId=connectionId;this.sequence=-1;this.lastDiscoverySync=0;
       }
       if (sequence <= this.sequence) return [];
       this.sequence=sequence;
       this.stopped=stopped===true;
-      if (this.stopped) this.onStop?.();
-      this.diagnostics=!this.stopped && validDiagnostics(diagnostics) ? diagnostics : null;
+      if (this.stopped) {
+        this.onStop?.();
+        for (const waiter of [...this.pollWaiters]) waiter.finish({commands:[],refresh:false,closing:false});
+      }
+      unchanged = !this.stopped && metadata.unchanged === true && tabs === undefined && this.lastDiscoverySync > 0;
+      if (!unchanged) this.diagnostics=!this.stopped && validDiagnostics(diagnostics) ? diagnostics : null;
     }
     this.lastSync = Date.now();
-    for (const ready of this.waiters) ready();
-    this.waiters.clear();
-    this.tabs = tabs.filter(t => t && Number.isInteger(t.id) && typeof t.grantId === 'string' && t.grantId.length > 0 && /^https?:\/\//.test(t.url)).map(({id,url,title,grantId}) => ({id,url,title,grantId}));
-    // Stop ends any wait: a call made while stopped must not run after Resume.
-    if (metadata?.stopped) this.seen.clear();
+    if (metadata?.stopped) {
+      this.tabs = [];
+      this.seen.clear();
+      this.lastDiscoverySync = this.lastSync;
+      this.refreshRequested = false;
+    } else if (!unchanged) {
+      // Preserve recently active tabs across quiet periods so a tab that
+      // navigates after >60s without syncs still gets the tabWait window.
+      for (const t of this.tabs) this.seen.set(t.id,this.lastSync);
+      this.tabs = (Array.isArray(tabs) ? tabs : []).filter(t => t && Number.isInteger(t.id) && typeof t.grantId === 'string' && t.grantId.length > 0 && /^https?:\/\//.test(t.url)).map(({id,url,title,grantId}) => ({id,url,title,grantId}));
+      this.lastDiscoverySync = this.lastSync;
+      this.refreshRequested = false;
+    }
     for (const t of this.tabs) this.seen.set(t.id,this.lastSync);
     for (const [id,time] of this.seen) if (this.lastSync - time > this.recentTab) this.seen.delete(id);
     for (const r of results) {
@@ -57,15 +149,25 @@ export class Broker {
         clearTimeout(job.timer); this.pending.delete(id); job.reject(new Error('Tab access revoked or document replaced'));
       }
     }
+    for (const ready of this.waiters) ready();
+    this.waiters.clear();
+    if (!unchanged || metadata?.stopped) {
+      for (const ready of this.freshWaiters) ready();
+      this.freshWaiters.clear();
+    }
+    if (metadata?.dequeue === false) {
+      this.flushPollWaiters();
+      return [];
+    }
     const queued = this.queue; this.queue = [];
     return queued.filter(c => this.pending.has(c.id));
   }
   getTab(tabId) {
-    if (Date.now() - this.lastSync > 5000) this.tabs = [];
+    if (!this.isConnected()) return null;
     return this.tabs.find(t => t.id === tabId) || null;
   }
   isGrantActive(tabId, grantId, url) {
-    if (this.stopped || Date.now() - this.lastSync > 5000) return false;
+    if (this.stopped || !this.isConnected()) return false;
     return this.tabs.some(t => t.id === tabId && t.grantId === grantId && (!url || t.url === url));
   }
   hasPendingUploadGrant(tabId, grantId) {
@@ -77,8 +179,9 @@ export class Broker {
   }
   call(name, args = {}, timeout = 10000, expectedGrantId) {
     try {
-      if (Date.now() - this.lastSync > 5000) this.tabs = [];
-      if (name === 'list_tabs') return Promise.resolve(this.tabs.map(({id,url,title}) => ({id,url,title})));
+      const connected = this.isConnected();
+      if (name === 'list_tabs') return Promise.resolve(connected && !this.stopped ? this.tabs.map(({id,url,title}) => ({id,url,title})) : []);
+      if (this.stopped) throw new Error('Tab is unavailable: check Safari website permission and Stop status');
       if (!['read_page','click','type','append_text','navigate','inspect_file_input','upload_file'].includes(name)) throw new Error('Unknown tool');
       if (name === 'navigate' && !/^https?:\/\//.test(args.url || '')) throw new Error('Only HTTP(S) navigation allowed');
       if (name === 'click' && !(exactlyOne(args.handle,args.selector,args.text) && [args.handle,args.selector,args.text].every(v => v === undefined || typeof v === 'string'))) throw new Error('Element handle, selector or text required (exactly one)');
@@ -99,23 +202,25 @@ export class Broker {
       if (expectedGrantId !== undefined) return this.enqueue(commandName,commandArgs,timeout,expectedGrantId);
       // Queue synchronously when the tab is listed, so the command binds to the
       // grant current at call time; otherwise wait for a recently listed tab.
-      if (this.tabs.some(t => t.id === commandArgs.tabId)) return this.enqueue(commandName,commandArgs,timeout);
+      if (connected && this.tabs.some(t => t.id === commandArgs.tabId)) return this.enqueue(commandName,commandArgs,timeout);
       return this.waitForTab(commandArgs.tabId).then(() => this.enqueue(commandName,commandArgs,timeout));
     } catch (error) { return Promise.reject(error); }
   }
   enqueue(name, args, timeout, expectedGrantId) {
-    const tab = this.tabs.find(t => t.id === args.tabId);
+    const tab = this.isConnected() ? this.tabs.find(t => t.id === args.tabId) : null;
     if (!tab) return Promise.reject(new Error('Tab is unavailable: check Safari website permission and Stop status'));
     if (expectedGrantId !== undefined && tab.grantId !== expectedGrantId) return Promise.reject(new Error('Tab access revoked or document replaced'));
     if (this.pending.size >= 16) return Promise.reject(new Error('Queue full'));
     return new Promise((resolve, reject) => {
       const id = randomUUID();
       const timer = setTimeout(() => { this.pending.delete(id); this.queue = this.queue.filter(c => c.id !== id); reject(new Error('Extension did not respond; outcome unknown, inspect before retrying')); }, timeout);
-      this.pending.set(id, {resolve, reject, timer, name, tabId: args.tabId, grantId: tab.grantId}); this.queue.push({id, name, args, grantId: tab.grantId});
+      this.pending.set(id, {resolve, reject, timer, name, tabId: args.tabId, grantId: tab.grantId});
+      this.queue.push({id, name, args, grantId: tab.grantId});
+      this.flushPollWaiters();
     });
   }
   async waitForTab(tabId) {
-    const present = () => this.tabs.some(t => t.id === tabId);
+    const present = () => this.isConnected() && this.tabs.some(t => t.id === tabId);
     if (present()) return true;
     const seen = this.seen.get(tabId);
     if (seen === undefined || Date.now() - seen > this.recentTab) return false;
@@ -126,16 +231,30 @@ export class Broker {
         const ready=()=>{clearTimeout(timer);this.waiters.delete(ready);resolve();};
         const timer=setTimeout(ready,Math.max(0,deadline-Date.now()));this.waiters.add(ready);
       });
-      if (Date.now() - this.lastSync > 5000) this.tabs = [];
     }
     return present();
   }
   async waitForSync(timeout = 3500) {
-    if (Date.now()-this.lastSync < 3000) return;
+    if (this.hasActivePoll() || Date.now()-this.lastSync < 3000) return;
     await new Promise(resolve => {
       const ready=()=>{clearTimeout(timer);this.waiters.delete(ready);resolve();};
       const timer=setTimeout(ready,timeout);this.waiters.add(ready);
     });
   }
-  close() { this.closed = true; for (const ready of this.waiters) ready(); this.waiters.clear(); for (const job of this.pending.values()) { clearTimeout(job.timer); job.reject(new Error('Bridge stopped')); } this.pending.clear(); this.queue = []; }
+  async waitForFreshSync(since, timeout = 3500) {
+    if (this.closed || this.lastDiscoverySync > since) return;
+    await new Promise(resolve => {
+      const ready=()=>{clearTimeout(timer);this.freshWaiters.delete(ready);resolve();};
+      const timer=setTimeout(ready,timeout);this.freshWaiters.add(ready);
+    });
+  }
+  close() {
+    this.closed = true;
+    for (const waiter of [...this.pollWaiters]) waiter.finish({commands:[],refresh:false,closing:true});
+    this.pollWaiters.clear();
+    for (const ready of this.waiters) ready(); this.waiters.clear();
+    for (const ready of this.freshWaiters) ready(); this.freshWaiters.clear();
+    for (const job of this.pending.values()) { clearTimeout(job.timer); job.reject(new Error('Bridge stopped')); }
+    this.pending.clear(); this.queue = [];
+  }
 }

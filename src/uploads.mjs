@@ -200,8 +200,12 @@ export function createUploadHandler({ broker, uploadStore, confirmUpload = confi
       return { error: `Between 1 and ${prepareOptions.maxFiles ?? MAX_UPLOAD_FILES} file paths are required` };
     }
 
-    wake?.();
-    await broker.waitForSync();
+    if (broker.stopped) return { error: 'Tab is unavailable: check Safari website permission and Stop status' };
+    if (!broker.isConnected()) {
+      wake?.();
+      await broker.waitForSync();
+    }
+    if (broker.stopped) return { error: 'Tab is unavailable: check Safari website permission and Stop status' };
     if (!broker.getTab(args.tabId)) await broker.waitForTab(args.tabId);
     const tab = broker.getTab(args.tabId);
     if (!tab) return { error: 'Tab is unavailable: check Safari website permission and Stop status' };
@@ -212,7 +216,7 @@ export function createUploadHandler({ broker, uploadStore, confirmUpload = confi
     let inspect;
     try {
       const pendingInspect = broker.call('inspect_file_input', { tabId: tab.id, ...inspectTarget, fileCount: args.paths.length }, 10000, tab.grantId);
-      wake?.();
+      if (broker.queue.length > 0) wake?.();
       inspect = await pendingInspect;
     } catch (error) {
       return { error: error.message };
@@ -244,10 +248,16 @@ export function createUploadHandler({ broker, uploadStore, confirmUpload = confi
         onApprovalEnd?.();
       }
       if (approved !== true) return { error: 'Upload cancelled by user' };
-      // Safari MV3 may suspend background polling while waiting for human approval;
-      // wake and resync before verifying the original document grant is still active.
-      wake?.();
-      await broker.waitForSync();
+      // Safari MV3 may suspend background execution while waiting for human approval;
+      // refresh via the open long-poll or wake before verifying the original document grant.
+      if (broker.hasActivePoll()) {
+        const before = broker.lastDiscoverySync;
+        broker.requestRefresh();
+        await broker.waitForFreshSync(before, 3500);
+      } else {
+        wake?.();
+        await broker.waitForSync();
+      }
       if (!broker.getTab(tab.id)) await broker.waitForTab(tab.id);
       if (!broker.isGrantActive(tab.id, tab.grantId, tab.url)) {
         return { error: 'Tab changed or access stopped during upload approval' };
@@ -265,7 +275,7 @@ export function createUploadHandler({ broker, uploadStore, confirmUpload = confi
         return meta;
       });
       const pendingUpload = broker.call('upload_file', { tabId: tab.id, ...inspectTarget, files: staged }, 30000, tab.grantId);
-      wake?.();
+      if (broker.queue.length > 0) wake?.();
       const result = await pendingUpload;
       return result;
     } catch (error) {

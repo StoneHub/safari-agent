@@ -1,9 +1,9 @@
 const status = document.getElementById('status');
 const stop = document.getElementById('stop');
 const resume = document.getElementById('resume');
-async function send(kind) {
+async function send(kind, probe = false) {
   try {
-    const result = await browser.runtime.sendMessage({kind});
+    const result = await browser.runtime.sendMessage(kind === 'status' && probe ? {kind, probe: true} : {kind});
     const d = result.diagnostics;
     const why = d && d.available === 0 && d.open > 0
       ? [d.noAccess && `${d.noAccess} need website access`, d.unreadable && `${d.unreadable} unreadable`, d.loading && `${d.loading} loading`, (d.private + d.unknownWindow) && `${d.private + d.unknownWindow} private`, d.notWeb && `${d.notWeb} not web pages`].filter(Boolean).join(', ')
@@ -20,5 +20,5 @@ async function send(kind) {
 }
 stop.addEventListener('click',() => send('stop'));
 resume.addEventListener('click',() => send('resume'));
-send('status');
-setInterval(() => send('status'),1000);
+send('status', true);
+setInterval(() => send('status', false),1000);
