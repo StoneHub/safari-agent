@@ -158,3 +158,47 @@ test('two MCP clients share one isolated daemon and filter only current syntheti
   }
  }
 }));
+
+test('isolated daemon notifies open /poll with closing:true on shutdown and preserves stopped status without polling',()=>fixture(async()=>{
+ const environment={...process.env,SAFARI_AGENT_PORT:'0'};
+ const client=mcp(environment);
+ let ownedDaemon;
+ try {
+  assert.equal((await client.request('initialize')).result.serverInfo.name,'safari-agent');
+  const firstCall=client.request('tools/call',{name:'list_tabs',arguments:{}}).catch(error=>({testFailure:error}));
+  const deadline=Date.now()+7000;
+  while(Date.now()<deadline){
+   try {ownedDaemon=await readConnection();break;} catch {await pause(25);}
+  }
+  assert.ok(ownedDaemon,'isolated daemon started');
+  const session=randomUUID();
+  await connectionRequest(ownedDaemon,'/sync',{tabs:[],results:[],connectionId:session,sequence:1,dequeue:false});
+  await firstCall;
+  // Open /poll, then stop the daemon and verify it cleanly sends {closing:true}.
+  const pollPromise=connectionRequest(ownedDaemon,'/poll',{connectionId:session,waitMs:10000},5000);
+  await pause(40);
+  // Also verify stopped status persists on /status after a single stopped:true sync.
+  await connectionRequest(ownedDaemon,'/sync',{tabs:[],results:[],connectionId:session,sequence:2,stopped:true,dequeue:false});
+  const stoppedStatus=await connectionRequest(ownedDaemon,'/status');
+  assert.equal(stoppedStatus.stopped,true);
+  assert.equal(stoppedStatus.extensionConnected,true);
+  await pollPromise;
+  // Resume with a non-stopped sync, re-open /poll, then SIGTERM daemon to prove {closing:true}.
+  await connectionRequest(ownedDaemon,'/sync',{tabs:[],results:[],connectionId:session,sequence:3,stopped:false,dequeue:false});
+  const closePollPromise=connectionRequest(ownedDaemon,'/poll',{connectionId:session,waitMs:10000},5000);
+  await pause(40);
+  process.kill(ownedDaemon.pid,'SIGTERM');
+  const pollReply=await closePollPromise;
+  assert.equal(pollReply.closing,true);
+  const stopDeadline=Date.now()+3000;
+  while(Date.now()<stopDeadline && await readConnection().catch(()=>null))await pause(25);
+  await assert.rejects(readConnection(),{code:'ENOENT'});
+ } finally {
+  client.child.stdin.end();
+  if(client.child.exitCode===null)client.child.kill('SIGTERM');
+  if(ownedDaemon){
+   const current=await readConnection().catch(()=>null);
+   if(current?.pid===ownedDaemon.pid && current.token===ownedDaemon.token)process.kill(ownedDaemon.pid,'SIGTERM');
+  }
+ }
+}));

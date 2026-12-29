@@ -27,8 +27,15 @@ const server = createTransport(broker, token, {
   }),
   serveUpload: createUploadServer(uploadStore, broker),
   status: () => {
-    const extensionConnected=Date.now()-broker.lastSync<5000;
-    return {version:1,pid:process.pid,extensionConnected,availableTabs:extensionConnected?broker.tabs.length:0,stopped:extensionConnected&&broker.stopped,diagnostics:extensionConnected?broker.diagnostics:null};
+    const extensionConnected = broker.isConnected();
+    return {
+      version: 1,
+      pid: process.pid,
+      extensionConnected: extensionConnected || broker.stopped,
+      availableTabs: extensionConnected && !broker.stopped ? broker.tabs.length : 0,
+      stopped: broker.stopped,
+      diagnostics: extensionConnected && !broker.stopped ? broker.diagnostics : null
+    };
   },
   lease: ({clientId,active}) => {
     if (typeof clientId !== 'string' || !/^[a-f0-9-]{36}$/.test(clientId)) throw new Error('Invalid client lease');
@@ -42,7 +49,11 @@ async function close() {
   closing = true;
   clearInterval(idle);
   uploadStore.revokeAll();
-  broker.close(); server.closeAllConnections(); server.close();
+  const hadPoll = broker.hasActivePoll();
+  broker.close();
+  // Allow an in-flight /poll response to flush {closing:true} so the extension drops cleanly to idle.
+  if (hadPoll) await new Promise(resolve => setTimeout(resolve, 50));
+  server.closeAllConnections(); server.close();
   await removeConnection(token);
 }
 const idle = setInterval(() => {
